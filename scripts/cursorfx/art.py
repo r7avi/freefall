@@ -465,6 +465,47 @@ def cur_file(image, hotspot):
     return struct.pack("<HHH", 0, 2, 1) + entry + data
 
 
+def ico_file(images):
+    """A multi-size .ico file from RGBA images (each square, at most 256 px)."""
+    entries, blobs = b"", b""
+    offset = 6 + 16 * len(images)
+    for image in images:
+        data = dib(image)
+        size = image.size[0]
+        entries += struct.pack("<BBBBHHII", size % 256, size % 256, 0, 0, 1, 32, len(data), offset)
+        blobs += data
+        offset += len(data)
+    return struct.pack("<HHH", 0, 1, len(images)) + entries + blobs
+
+
+def app_icon(theme, size):
+    """The tray and shortcut icon: the theme's arrow centred on a dark rounded badge."""
+    badge = Image.new("RGBA", (size * SS, size * SS), (0, 0, 0, 0))
+    ImageDraw.Draw(badge).rounded_rectangle(
+        (0, 0, size * SS - 1, size * SS - 1),
+        radius=size * SS // 4,
+        fill=(16, 18, 30, 235),
+        outline=rgb(STYLE[theme]["accent"]) + (255,),
+        width=max(1, size * SS // 24),
+    )
+    badge = badge.resize((size, size), Image.Resampling.LANCZOS)
+    art, _ = pointer(theme, "arrow", max(16, round(size * 0.9)))
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    canvas.alpha_composite(badge)
+    layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    layer.paste(art, (size // 6, size // 8), art)
+    canvas.alpha_composite(layer)
+    return canvas
+
+
+def art_hash():
+    """Changes whenever this file changes, so cached icons and cursors are rebuilt."""
+    import hashlib
+    from pathlib import Path
+
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:10]
+
+
 def _chunk(tag, data):
     return tag + struct.pack("<I", len(data)) + data + (b"\0" if len(data) % 2 else b"")
 

@@ -392,6 +392,11 @@ class Renderer:
             self.out(
                 stats=dict(
                     self.stats,
+                     quiet=sorted(self.quiet),
+                    paused=sorted(self.life.paused),
+                    mode=self.life.mode,
+                    effects=len(self.director.effects),
+                    samples=len(self.director.samples),
                     quality=round(self.director.quality, 2),
                     raw=self.raw,
                     excluded=self.layer.excluded,

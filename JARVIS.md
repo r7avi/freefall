@@ -72,6 +72,8 @@ While Jarvis runs, the Windows pointer becomes a themed, animated pointer, and a
 
 **Fallback.** If the recovery helper cannot start or a pointer cannot be created, Jarvis keeps the Windows pointer and runs effects only. The menu shows **Status: Effects only (Windows pointer)** with the reason under **More options**.
 
+**Without Jarvis.** Double-click **CursorFX** (on your Desktop or in the Freefall folder) or run **CursorFX.cmd**. It runs in the notification area with its own icon. Click the icon for the same menu, plus **Exit CursorFX**, which restores the Windows pointer. Its settings are saved in **%LOCALAPPDATA%\cursorfx\settings.json**. Run only one of the two: while the tray app runs, Jarvis leaves the cursor to it. `CursorFX.cmd --shortcut desktop` recreates the shortcuts.
+
 **Preview.** **Preview effects** opens a local window. Choose any of the 72 effects by name, replay a whole theme, compare one effect across all four themes, run a demo path, or use the sandbox: a sample button, a drag chip and a dummy search box. The preview never moves your pointer, changes the system cursor, types into other apps or searches the web. Run it directly with `.\.venv\Scripts\pythonw.exe scripts\cursorfx\preview.py`.
 
 **Testing.**

@@ -606,3 +606,55 @@ def test_live_instances_are_replayable():
     a, b = scenes.instance(spec, seed=9), scenes.instance(spec, seed=9)
     assert [a.rand(i) for i in range(5)] == [b.rand(i) for i in range(5)]
     assert isinstance(a, Live) and not math.isnan(a.rand(1))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows structures")
+def test_raw_mouse_layout_matches_windows():
+    """RAWMOUSE has 2 bytes of padding before its button union. Without it, clicks read as movement."""
+    import ctypes
+
+    from cursorfx import win32
+
+    assert win32.RAWMOUSE.usButtonFlags.offset == 4
+    assert win32.RAWMOUSE.usButtonData.offset == 6
+    assert win32.RAWMOUSE.ulExtraInformation.offset == 20
+    assert ctypes.sizeof(win32.RAWMOUSE) == 24 and ctypes.sizeof(win32.RAWINPUT) == 48
+
+
+def test_app_icon_file_is_a_valid_multi_size_ico():
+    import struct
+
+    from cursorfx import art
+
+    data = art.ico_file([art.app_icon("gale", n) for n in (16, 32, 48)])
+    reserved, kind, count = struct.unpack("<HHH", data[:6])
+    assert (reserved, kind, count) == (0, 1, 3)
+    sizes = [data[6 + 16 * i] for i in range(3)]
+    assert sizes == [16, 32, 48]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="tray app is Windows only")
+def test_tray_app_saves_settings_without_dropping_other_fields(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from cursorfx import app
+
+    monkeypatch.setattr(app, "HOME", tmp_path)
+    monkeypatch.setattr(app, "SETTINGS", tmp_path / "settings.json")
+    (tmp_path / "settings.json").write_text(json.dumps({"other": 1, "cursor": {"theme": "storm", "enabled": False}}))
+    saved = app.read_settings()
+    from cursorfx.controls import load
+
+    prefs = load(saved)
+    assert prefs["theme"] == "storm" and prefs["enabled"] is False
+    fake = SimpleNamespace(settings=saved, controls=SimpleNamespace(prefs=dict(prefs, theme="rubber")))
+    app.App.save(fake)
+    data = json.loads((tmp_path / "settings.json").read_text())
+    assert data["other"] == 1 and data["cursor"]["theme"] == "rubber"
+
+
+def test_engine_package_does_not_import_jarvis_or_freefall():
+    for path in (SCRIPTS / "cursorfx").rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        assert not re.search(r"^\s*(from|import)\s+(jarvis|freefall)", text, re.M), path.name

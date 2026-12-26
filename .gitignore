@@ -9,6 +9,7 @@ runs/
 .scratch/
 .tools/
 /Jarvis.lnk
+/CursorFX.lnk
 clients/windows/packaging/out/
 .DS_Store
 *.egg-info/

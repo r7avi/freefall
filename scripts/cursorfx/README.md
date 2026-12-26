@@ -33,4 +33,4 @@ host.restore()                                      # Windows pointer back now
 host.stop()
 ```
 
-Run `python scripts/cursorfx/preview.py` for the preview. Effect IDs are `theme.row.name`, for example `storm.03.fast_sweep`.
+Run it as a tray app with `pythonw scripts/cursorfx/app.py` (`controls.py` holds the shared menu and settings, `tray.py` the notification icon, `shortcut.py` makes a `.lnk` with the themed icon). Run `python scripts/cursorfx/preview.py` for the preview. Effect IDs are `theme.row.name`, for example `storm.03.fast_sweep`.

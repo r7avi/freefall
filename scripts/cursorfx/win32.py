@@ -152,8 +152,10 @@ class RAWINPUTHEADER(ctypes.Structure):
 
 
 class RAWMOUSE(ctypes.Structure):
+    # C layout: usFlags, 2 bytes of padding, then the ULONG union {usButtonFlags, usButtonData} at offset 4.
     _fields_ = [
         ("usFlags", wintypes.USHORT),
+        ("_pad", wintypes.USHORT),
         ("usButtonFlags", wintypes.USHORT),
         ("usButtonData", wintypes.USHORT),
         ("ulRawButtons", wintypes.ULONG),
