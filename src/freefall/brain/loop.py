@@ -804,6 +804,12 @@ class Brain:
         self._refocus_due = False
         self._refocus_target: int | None = None
         self._answered_in: int | None = None
+        # The process confirmations are answered in, when the host knows it: an
+        # approval card the host app shows in this process (Jarvis). None: the
+        # app in front when the prompt closes is read (a terminal). A host that
+        # answers without showing anything leaves the target in front, which
+        # read back would look like the terminal and refuse every key.
+        self.answer_pid: int | None = None
         # The target this line was refocused to; re-read right before the send.
         self._send_to: int | None = None
         # An approved click left the app the user answered in (the terminal)
@@ -1750,7 +1756,11 @@ class Brain:
                 self._refocus_due = True
                 self._answered_in = None
         if self.front_app is not None:
-            self._answered_in = await asyncio.to_thread(self.front_app.front_pid)
+            self._answered_in = (
+                self.answer_pid
+                if self.answer_pid is not None
+                else await asyncio.to_thread(self.front_app.front_pid)
+            )
         return ok
 
     async def _ask_to_adopt(self, cmd: Command, pid: int) -> str | None:

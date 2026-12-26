@@ -1182,3 +1182,28 @@ def test_windows_front_pid_fails_closed_when_user32_fails(monkeypatch):
     monkeypatch.setattr(focus, "_win32", broken)
     app = WindowsFrontApp()
     assert app.front_pid() is None and app.activate(TARGET) is False and app.bundle_id(TARGET) is None
+
+
+def test_a_host_that_answers_without_switching_apps_keeps_typing():
+    """Jarvis approves ordinary steps itself (hands-free) and nothing comes to
+    the front. Read back, the app in front after the answer was the target, so
+    every key was refused as if typed into the terminal. With the answering
+    process known (`answer_pid`), the target stays and the keys are sent."""
+    front = FakeFront()
+    brain, sink, ks, sent_front = cli_brain(front, switch_to=None)
+    t = dispatch(brain, 'type "hello"')
+    assert sink.sent == [] and t.extra["error"] == TARGET_NOT_IN_FRONT  # the bug, without answer_pid
+    front = FakeFront()
+    brain, sink, ks, sent_front = cli_brain(front, switch_to=None)
+    brain.answer_pid = TERMINAL  # the host's own process, where its approval card lives
+    t = dispatch(brain, 'type "hello"')
+    assert sink.sent == [('type "hello"', False)] and sent_front == [TARGET] and not ks.stopped
+
+
+def test_a_host_never_types_into_itself():
+    """The host's own window in front when the prompt opens is never a target."""
+    front = FakeFront(front=TERMINAL)
+    brain, sink, ks, sent_front = cli_brain(front, switch_to=None)
+    brain.answer_pid = TERMINAL
+    t = dispatch(brain, 'type "hello"')
+    assert sink.sent == [] and t.extra["error"] == TARGET_NOT_IN_FRONT

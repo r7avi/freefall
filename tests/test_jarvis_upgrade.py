@@ -80,7 +80,7 @@ def test_handoff_is_not_recursive(tasks, monkeypatch):
         if kind == "finished":
             finished.append(data[2])
     # A job that came from the model can never hand work back again.
-    assert job.status == "done" and runs == [] and "control my screen" in finished[0]
+    assert job.status == "done" and runs == [] and "Say it as a command" in finished[0]
 
 
 def gated(tasks, monkeypatch, task):
@@ -347,3 +347,88 @@ def test_tasks_menu_and_memory_settings(tasks, monkeypatch, tmp_path, interprete
 def test_live_guidance_names_no_protected_action(tasks):
     """The guidance added to every live task must never change what the safety gate asks about."""
     assert tasks.categories(tasks.jarvis.GUIDE) == set() and "\n" not in tasks.jarvis.GUIDE
+
+
+@pytest.mark.parametrize(
+    "said, lane",
+    [
+        ("click on photos", "live"),
+        ("Now click on the photo of the man in yellow", "live"),
+        ("ok click images", "live"),
+        ("draw a house in Paint", "live"),
+        ("look at my screen and click the yellow one", "live"),
+        ("what's on my screen? click the first result", "live"),
+        ("show me images", "live"),
+        ("play the first video", "live"),
+        ("pick the second result", "live"),
+        ("what is on my screen?", "preview"),
+        ("look at my screen", "preview"),
+        ("how do I draw a circle?", "chat"),
+        ("tell me a joke", "chat"),
+    ],
+)
+def test_screen_actions_go_to_the_live_agent(tasks, said, lane):
+    assert tasks.route(said)[0] == lane
+
+
+@pytest.mark.parametrize(
+    "user, reply, live",
+    [
+        ("could you get me to the comments section", "I can't control your screen, sir.", True),
+        ("get me to the comments", "Sure.\nACTION: scroll down", True),
+        ("how do I open the comments?", "I'm unable to access your computer.", False),
+        ("tell me about the weather", "I don't have access to your screen.", False),
+    ],
+)
+def test_a_refusal_or_fumbled_handback_runs_the_users_own_words(tasks, monkeypatch, user, reply, live):
+    events = Queue()
+    runs = []
+
+    async def chat(text, history):
+        return reply
+
+    monkeypatch.setattr(tasks.jarvis, "chat", chat)
+    monkeypatch.setattr(tasks.jarvis, "desktop", lambda task, live, *, controls: runs.append(task) or "Done.")
+    jobs = tasks.Jobs(lambda *a: events.put(a))
+    jobs.submit(user, mode="chat")
+    finished = []
+    deadline = 2 if live else 1
+    while len(finished) < (2 if live else 1):
+        kind, data = events.get(timeout=deadline)
+        if kind == "finished":
+            finished.append(data[2])
+    if live:
+        assert finished[0] == "On it, boss." and runs and runs[0].startswith(tasks.plain(user))
+    else:
+        assert runs == [] and finished[0] == reply
+
+
+def test_a_follow_up_live_task_knows_the_last_one(tasks, monkeypatch):
+    from types import SimpleNamespace
+
+    runs = []
+    monkeypatch.setattr(tasks.jarvis, "desktop", lambda task, live, *, controls: runs.append(task) or "Done.")
+    jobs = tasks.Jobs(lambda *a: None, SimpleNamespace(enabled=True))
+    jobs.desktop_request("live", "search google images for Ronaldo", jobs.generation)
+    jobs.desktop_request("live", "click the one in yellow", jobs.generation)
+    assert runs[0] == "search google images for Ronaldo"
+    assert runs[1] == "click the one in yellow (My previous request, already done: search google images for Ronaldo.)"
+    jobs.sleep()
+    jobs.desktop_request("live", "scroll down", jobs.generation)
+    assert runs[2] == "scroll down"
+
+
+def test_desktop_tells_freefall_approvals_are_answered_in_this_process(tasks, monkeypatch):
+    from types import SimpleNamespace
+
+    seen = []
+
+    def run(args):
+        seen.append((args.confirm_in_process, args.max_turns))
+        args.on_result(SimpleNamespace(status="done", summary="Done."))
+
+    monkeypatch.setattr(tasks.jarvis.cli, "cmd_run", run)
+    monkeypatch.delenv("FREEFALL_DATA_DIR", raising=False)
+    jobs = tasks.Jobs(lambda *a: None, SimpleNamespace(enabled=True, screen_authorized=True))
+    tasks.jarvis.desktop("scroll down", True, controls=jobs)
+    assert seen == [(True, tasks.jarvis.LIVE_TURNS)]

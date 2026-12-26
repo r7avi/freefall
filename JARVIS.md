@@ -31,6 +31,10 @@ During that two-minute window, nearby speech can also be interpreted as a comman
 | "What's on my screen?" | Sends one fresh screenshot and the question to DeepSeek. |
 | "Open Chrome and search for Kubernetes." | Opens a Google search in Chrome. When Chrome is already open, the search opens in one new tab of that window, not a new window. Google receives the query. |
 | "Control my screen, scroll down." | Starts a live Freefall desktop task. |
+| "Click on images." / "Click the photo of the man in yellow." | A live desktop task looks at the screen and clicks what you describe. |
+| "Now click the second one." | Within two minutes of a live task, the next one is told what the last one did. |
+| "Draw a house in Paint." | Opens Paint and draws with the mouse. |
+| "Look at my screen and click the first result." | A screen question that asks for an action becomes a live task. |
 | "Minimise Notepad." / "Maximise Chrome." / "Restore Notepad." | Changes that window locally, then reads its state back before saying it is done. |
 | "Snap Chrome to the left." / "Move it to the right." | Fills the left or right half of the window's monitor. |
 | "Move Chrome to the other monitor." | Moves it to the left, right, main, other or numbered monitor (numbered left to right). |

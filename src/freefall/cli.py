@@ -1057,7 +1057,7 @@ async def _run_async(args, cfg: Config) -> int:
         # session does: what one task was allowed never counts for the next,
         # and each task is checked exactly as a single task is. What it sent
         # does count (carry_sends in run_one below).
-        return Brain(
+        made = Brain(
             provider=provider,
             decider=decider,
             ring=ring,
@@ -1085,6 +1085,11 @@ async def _run_async(args, cfg: Config) -> int:
                 show_events=not args.quiet,
             ),
         )
+        # A host app whose confirm_action answers in this process (its own card,
+        # or hands-free without one): that process is where answers come from.
+        if getattr(args, "confirm_in_process", False):
+            made.answer_pid = os.getpid()
+        return made
 
     brain = new_brain()
     current = _Current(brain)  # the input monitor reaches the task running now

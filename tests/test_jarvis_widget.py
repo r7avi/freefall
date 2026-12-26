@@ -91,7 +91,7 @@ def test_independent_lanes_and_queue(tasks, monkeypatch):
     finally:
         release.set()
     assert next_result() == "open first"
-    assert next_result() == "open second"
+    assert next_result().startswith("open second")  # with the first one as context
 
 
 def test_stop_drops_queued_actions(tasks, monkeypatch):

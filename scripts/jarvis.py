@@ -39,9 +39,12 @@ SYSTEM = (
     "download, change a setting and the like), reply with exactly one line: "
     "ACTION: <a clear, complete instruction for the desktop agent, in English>. Write nothing else in that case. "
     "The instruction must stand alone, name the app or site, keep using the windows and tabs already open, "
-    "and add nothing Ravi did not ask for. "
+    "and add nothing Ravi did not ask for. Describe what to click by how it looks when Ravi does (the photo of "
+    "the person in yellow, the second video). You do control this PC through the agent: never say you cannot "
+    "see or control the screen, and never ask Ravi to grant access or permission; write the ACTION line. "
     "Otherwise answer normally, never claim to have performed actions and never ask Ravi to type commands."
 )
+LIVE_TURNS, LIVE_SECONDS = 25, 300
 # Added to every live desktop task. One line: a line break would make Freefall read a task list.
 # No protected words (send, delete, close, ...) so it never changes what the safety gate asks about.
 GUIDE = (
@@ -78,6 +81,8 @@ def configure():
         FREEFALL_PROVIDER=MODEL,
         FREEFALL_DECIDER="local",
         FREEFALL_DATA_DIR=str(ROOT / "runs/jarvis"),
+        # Spoken tasks chain several steps (open, search, pick a result): room for them. Esc twice stops.
+        FREEFALL_MAX_SECONDS=str(LIVE_SECONDS),
         FREEFALL_RUNS_DIR=str(ROOT / "runs/jarvis"),
     )
 
@@ -247,9 +252,8 @@ def desktop(task, live, *, controls=None):
         pass  # a locked or damaged store must not block the request; Freefall reports its own errors
     if live:
         task = " ".join(task.split()) + GUIDE
-    args = cli.build_parser().parse_args(
-        ["run", "--provider", MODEL, "--decider", "local", "--live" if live else "--dry-run", "--text=" + task]
-    )
+    mode = ["--live", "--max-turns", str(LIVE_TURNS)] if live else ["--dry-run"]
+    args = cli.build_parser().parse_args(["run", "--provider", MODEL, "--decider", "local", *mode, "--text=" + task])
     args.on_result = results.append
     errors = []
     args.on_failure = errors.append
@@ -260,6 +264,9 @@ def desktop(task, live, *, controls=None):
             args.yes_live = live
         args.ask_live = controls.ask_live
         args.confirm_action = controls.confirm_action
+        # Approvals are answered in this process (the card, or hands-free with no card). Without this,
+        # Freefall took the app in front as a terminal after each auto-approval and refused every key.
+        args.confirm_in_process = True
         args.on_stop_ready = controls.on_stop_ready
         if hasattr(controls, "on_posted"):
             args.on_posted = controls.on_posted

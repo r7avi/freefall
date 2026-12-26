@@ -79,6 +79,16 @@ def answer(text):
     return None
 
 
+# Verbs that act on the screen. A screen question that also asks for one of these is a live task.
+# Only as a command that starts a clause: "and click the first one", not "which file is open?".
+ACTS = re.compile(
+    r"(?:^|[,.?!;:]\s*|\b(?:and|then|please|now|also)\s+)"
+    r"(?:(?:double[- ]|right[- ])?click|tap|press|scroll|type|draw|paint|sketch|drag|select|choose|pick|"
+    r"open|close|play|pause|zoom|fill in|hover)\b",
+    re.I,
+)
+
+
 def route(text):
     if whatsapp_request(text):
         return "whatsapp", text
@@ -96,13 +106,16 @@ def route(text):
     ):
         m = re.match(re.escape(prefix) + r"\b[\s:,.!-]*", text, re.I)
         if m:
-            return lane, text[m.end() :].strip() or ("Describe my screen." if lane == "preview" else "")
+            rest = text[m.end() :].strip()
+            if lane == "preview" and ACTS.search(rest):
+                return "live", text  # "look at my screen and click the yellow one" is a task, not a question
+            return lane, rest or ("Describe my screen." if lane == "preview" else "")
     # Examples, general questions and quoted instructions must stay text-only.
-    cleaned = re.sub(r"^(?:(?:can|could|would) you )?(?:please[ ,]+)?", "", text.strip(), flags=re.I)
+    cleaned = plain(text) or text.strip()
     if re.search(r"\bon my screen\b", cleaned, re.I) and re.match(
         r"^(?:explain|what|why|how|tell me|read|describe)\b", cleaned, re.I
     ):
-        return "preview", text
+        return ("live" if ACTS.search(cleaned) else "preview"), text
     if re.match(
         r"^(?:explain|define|how (?:do|would|can|to)|what does|write (?:an?|some)|tell me how|"
         r"open[- ]source|type of|focus on|press release|select .* from|copy of|go to sleep)\b",
@@ -115,7 +128,10 @@ def route(text):
         r"navigate to|search google|search (?:on |in )?(?:chrome|the browser)|close|move the mouse|drag|resize|"
         r"minimi[sz]e|maximi[sz]e|fill in|paste|copy|send|reply|pause|resume|mute|unmute|skip|"
         r"turn (?:on|off|up|down)|volume|new tab|go back|refresh|reload|delete|rename|save|download|"
-        r"create (?:a |an )?(?:new )?(?:file|folder|tab|window|document)|sign out|log out)\b",
+        r"create (?:a |an )?(?:new )?(?:file|folder|tab|window|document)|sign out|log out|"
+        r"draw|paint|sketch|tap|hit|pick|choose|hover|enter|zoom|play the|watch the|like the|"
+        r"write (?:in|into|on)|show (?:me )?(?:the )?(?:images|photos|pictures|videos|news|results|maps)|"
+        r"(?:go|navigate) (?:back|forward|home|up|down)|find (?:the|a|an) .+ (?:on|in) (?:this|the) (?:page|screen|site))\b",
         cleaned,
         re.I,
     ):
@@ -126,7 +142,7 @@ def route(text):
         cleaned,
         re.I,
     ):
-        return "preview", text
+        return ("live" if ACTS.search(cleaned) else "preview"), text
     return "chat", text
 
 
@@ -159,7 +175,8 @@ DESKTOP_INTENT = re.compile(
     r"write|reply|answer the|click|tap|press|select|choose|scroll|close|download|upload|install|go to|go back|"
     r"navigate|show me|take me|get me|bring up|pull up|put on|switch|minimi[sz]e|maximi[sz]e|move|snap|find|"
     r"watch|listen to|mute|unmute|volume|turn (?:on|off|up|down)|increase|decrease|enable|disable|set|change|"
-    r"fill|copy|paste|save|rename|create|delete|check my|read (?:this|the|my)|zoom|refresh|reload|new tab)\b",
+    r"fill|copy|paste|save|rename|create|delete|check my|read (?:this|the|my)|zoom|refresh|reload|new tab|"
+    r"draw|paint|sketch|pick|hover|drag)\b",
     re.I,
 )
 KNOWLEDGE = re.compile(
@@ -202,6 +219,22 @@ def handoff(user, reply):
         # No local operation matches: the live desktop agent looks at the screen and works it out.
         lane = "live"
     return instruction, lane
+
+
+# A chat reply claiming the assistant cannot act on the computer.
+REFUSAL = re.compile(
+    r"\b(?:can(?:no|')?t|cannot|unable to|not able to|don'?t have (?:access|the ability|control)|no (?:access|way to))"
+    r"\b[^.?!]{0,60}\b(?:screen|computer|control|click|access|device|pc|desktop|interact|browser|mouse)",
+    re.I,
+)
+
+
+def wants_desktop(user):
+    """The user's words ask for something done on the computer, by the same tests a hand-back passes."""
+    asked = plain(user)
+    if not asked or INLINE.search(asked) or re.search(r"[\"\u201c\u2018'].*\b(?:action|command)\b", asked, re.I):
+        return False
+    return not KNOWLEDGE.match(asked) and bool(DESKTOP_INTENT.search(asked))
 
 
 def without_control(text):
@@ -379,6 +412,8 @@ class Jobs:
         # The WhatsApp draft awaiting approval. An edit declines it and asks again.
         self.draft = None
         self.screen_generation, self.screen_text, self.screen_job = 0, "", None
+        # The last live task that finished, as (text, finished at): "now click the second one" follows it.
+        self.last_live = None
         # A WhatsApp message waiting for its recipient or text: [name, message, deadline].
         self.awaiting = None
         # Animated cursor effects, set by the widget: visual(kind, at=None, **coordinates). Never text.
@@ -699,6 +734,8 @@ class Jobs:
                     return self.ask_window(action, others, where, said)
             else:
                 options = self.desk.find(target)
+                if options and all(score(w, target) < 40 for w in options):
+                    return False  # only a page title matched: "show me images" acts on the page
                 if not options:
                     known = target.lower() in ALIASES or target.lower() in (jarvis_desktop._start_apps or {})
                     if not known:
@@ -740,6 +777,7 @@ class Jobs:
     def sleep(self):
         """Forget temporary references when the conversation ends. Jobs keep running."""
         self.context.clear()
+        self.last_live = None
         self.clarify = None
         self.awaiting = None
 
@@ -1084,7 +1122,23 @@ class Jobs:
             return PHRASES["cancelled"]
         if mode == "live":
             self.post("note", "Live task: screenshots go to DeepSeek while it runs. Press Esc twice to stop.")
-        return self._capturing(lambda: jarvis.desktop(text, mode == "live", controls=self))
+            # An approved WhatsApp send keeps its reviewed wording only.
+            asked, text = text, (text if self.approved else self.follow_on(text))
+            self.screen_text = text
+            result = self._capturing(lambda: jarvis.desktop(text, True, controls=self))
+            if generation == self.generation and not (job is not None and job.status == "cancelled"):
+                self.last_live = (asked, monotonic())  # a stopped task was not done, so nothing follows it
+            return result
+        return self._capturing(lambda: jarvis.desktop(text, False, controls=self))
+
+    def follow_on(self, text):
+        """The task with the last live request for context, when it finished in the last two minutes,
+        so "now click the one in yellow" knows which page it means."""
+        last = self.last_live
+        if last is None or monotonic() - last[1] > 120 or last[0] == text:
+            return text
+        earlier = " ".join(last[0].split())[:160]
+        return f"{text} (My previous request, already done: {earlier}.)"
 
     def _capturing(self, work):
         hook = self.on_capture
@@ -1104,10 +1158,18 @@ class Jobs:
             self.post("note", "Doing: " + instruction)
             self.enqueue(why, instruction, origin="handoff")
             return "Right away, sir.", False
+        refused = why is None and REFUSAL.search(result or "")
+        if (why in {"malformed"} or refused) and job.origin == "user" and job.generation == self.generation:
+            if wants_desktop(job.text):
+                # The model fumbled the hand-back or claimed it has no control. The user's own words go
+                # to the live agent, which looks at the screen. Nothing the model wrote becomes the task.
+                self.post("note", "Doing it on screen: " + plain(job.text))
+                self.enqueue("live", plain(job.text), origin="handoff")
+                return "On it, boss.", spoken
         if why:
             self.post("note", f"Ignored a control line from the chat model ({why}).")
             text = without_control(result)
-            return text or "I can't do that from a conversation. Say control my screen, then the task.", spoken
+            return text or "I couldn't work out that task. Say it as a command, like click the first photo.", spoken
         return result, spoken
 
     def run(self, lane):

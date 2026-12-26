@@ -402,7 +402,12 @@ CASES = [
             ("reply", {"get me to the comments": "Sure.\nACTION: scroll down"}),
             ("say", "Jarvis, get me to the comments"),
         ],
-        dict(kinds=["chat"], say="Sure."),
+        # The model's line is ignored; the user's own words go to the live agent.
+        dict(
+            kinds=["chat", "live"],
+            say="Done on screen",
+            check=lambda h: h.rec.effects[1][1][0] == "get me to the comments",
+        ),
     ),
     (
         "out of scope handoff",
