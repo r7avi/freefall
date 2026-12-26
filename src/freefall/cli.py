@@ -999,9 +999,13 @@ async def _run_async(args, cfg: Config) -> int:
         backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
     except Exception as exc:
         out(f"capture unavailable: {exc}")
+        if on_failure := getattr(args, "on_failure", None):
+            on_failure(f"Screen capture unavailable. {exc}")
         tele.close()
         return 2
     killswitch = KillSwitch()
+    if on_stop_ready := getattr(args, "on_stop_ready", None):
+        on_stop_ready(killswitch.trigger)
     exec_backend = make_input_backend(live)
     executor = Executor(exec_backend, clock, killswitch, live=live)
     call_soon = asyncio.get_running_loop().call_soon_threadsafe
@@ -1037,7 +1041,7 @@ async def _run_async(args, cfg: Config) -> int:
             threshold=cfg.risk_threshold,
             timeout_s=cfg.risk_timeout_s,
             mode=cfg.risk_check,
-            confirm=terminal_confirm,
+            confirm=getattr(args, "confirm_action", terminal_confirm),
             live=live,
             confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
             fast_path=cfg.risk_fast_path,
@@ -1100,6 +1104,8 @@ async def _run_async(args, cfg: Config) -> int:
             out(f"warning: {monitor.error}; Esc x2 and user-input interruption are OFF")
             if live:
                 out("refusing --live without the input monitor")
+                if on_failure := getattr(args, "on_failure", None):
+                    on_failure(f"Could not enable desktop control. {monitor.error}")
                 monitor.stop()
                 tasks.close()
                 tele.close()
@@ -1225,6 +1231,9 @@ async def _run_async(args, cfg: Config) -> int:
     print(f"log: {tele.path}")
     tele.close()
     tasks.close()
+    # An interactive caller can read the final result once desktop control is released.
+    if on_result := getattr(args, "on_result", None):
+        on_result(result)
     ok = {"done", "asked", "max_turns"} | ({"unverified"} if not live else set())  # dry-run cannot verify
     if n > 1:
         # Every task of the list ran and ended well (a question for the user ends the list early).
@@ -1431,7 +1440,8 @@ def cmd_run(args) -> int:
             from .safety.terminal import ask_line
 
             try:
-                answer = ask_line("Type 'live' to continue: ")
+                prompt = getattr(args, "ask_live", ask_line)
+                answer = prompt("Type 'live' to continue: ")
             except EOFError:
                 print("aborted: no terminal to type the confirmation in; use --yes-live to skip it")
                 return 2
@@ -1450,6 +1460,8 @@ def cmd_run(args) -> int:
         return 130
     except AgentActing as exc:
         print(f"refusing --live: {exc}", file=sys.stderr)
+        if on_failure := getattr(args, "on_failure", None):
+            on_failure(str(exc))
         return 2
 
 

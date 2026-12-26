@@ -1,0 +1,331 @@
+"""Windows console for Freefall. Chat never starts a desktop session."""
+
+import argparse
+import asyncio
+import base64
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import wave
+from getpass import getpass
+from pathlib import Path
+
+import httpx
+
+from freefall import cli
+from freefall.config import Config
+from freefall.providers import Message, ProviderError, get_provider
+from freefall.providers._http import aclose_all
+from freefall.redact import redact
+from freefall.typed_text import scrub
+
+ROOT = Path(__file__).resolve().parents[1]
+KEY_FILE = ROOT / ".env.jarvis.key"
+SPEECH = ROOT / ".venv/speech/Scripts/python.exe"
+MODEL = "deepseek:deepseek-flash"
+GREETING = "At your service, Ravi. What shall we tackle first?"
+SYSTEM = (
+    "You are Jarvis, Ravi's voice assistant. Speak in clear, composed British English, "
+    "with quiet confidence and occasional understated dry wit. Address Ravi as sir sparingly. "
+    "Lead with the answer. Prefer one or two short, natural sentences unless asked for detail. "
+    "Avoid markdown when speaking. In this chat you cannot see or control the computer. "
+    "Never claim to have performed actions. For desktop tasks suggest saying Look at my screen or Control my screen, or typing /screen or /live."
+)
+
+
+def replace_key():
+    save_key(getpass("DeepSeek API key (hidden) > ").strip())
+
+
+def save_key(key):
+    import win32crypt
+
+    if not key.startswith("sk-") or len(key) < 20 or any(c.isspace() for c in key):
+        raise ValueError("Expected a DeepSeek key beginning with sk-")
+    data = win32crypt.CryptProtectData(key.encode(), "Freefall DeepSeek", None, None, None, 1)
+    tmp = KEY_FILE.with_suffix(".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(KEY_FILE)
+    print("Saved the encrypted key for this Windows account.")
+
+
+def configure():
+    import win32crypt
+
+    if not KEY_FILE.exists():
+        replace_key()
+    key = win32crypt.CryptUnprotectData(KEY_FILE.read_bytes(), None, None, None, 1)[1].decode()
+    os.environ.update(
+        DEEPSEEK_API_KEY=key,
+        FREEFALL_DEEPSEEK_BASE_URL="https://api.deepseek.com",
+        FREEFALL_PROVIDER=MODEL,
+        FREEFALL_DECIDER="local",
+        FREEFALL_DATA_DIR=str(ROOT / "runs/jarvis"),
+        FREEFALL_RUNS_DIR=str(ROOT / "runs/jarvis"),
+    )
+
+
+def spoken_text(text):
+    text = re.sub(r"\x60\x60\x60.*?(?:\x60\x60\x60|$)", " The code is on screen. ", text, flags=re.S)
+    text = re.sub(r"https?://\S+", "link on screen", text)
+    text = " ".join(re.sub(r"[*#\x60_]", " ", text).split())
+    if len(text) > 600:
+        text = text[:560].rsplit(" ", 1)[0] + ". The rest is on screen."
+    return text
+
+
+def windows_wav(text):
+    """Render into memory even on PCs where SAPI has no default output token."""
+    from win32com.client import Dispatch
+
+    voice = Dispatch("SAPI.SpVoice")
+    for token in voice.GetVoices():
+        if token.GetAttribute("Language").lower() == "809" and token.GetAttribute("Gender") == "Male":
+            voice.Voice = token
+            break
+    audio = Dispatch("SAPI.SpMemoryStream")
+    fmt = Dispatch("SAPI.SpAudioFormat")
+    fmt.Type = 22  # SAFT22kHz16BitMono
+    audio.Format = fmt
+    voice.AudioOutputStream = audio
+    voice.Rate = -1
+    voice.Speak(text, 16)  # SVSFIsNotXML, including for model-generated text
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setparams((1, 2, 22050, 0, "NONE", ""))
+        wav.writeframes(bytes(audio.GetData()))
+    return buf.getvalue()
+
+
+class Voice:
+    def __init__(self, local=False):
+        self.local = local
+        self.worker = None
+
+    def request(self, **request):
+        if self.worker is None or self.worker.poll() is not None:
+            env = {k: v for k, v in os.environ.items() if not k.endswith(("_KEY", "_TOKEN", "_SECRET"))}
+            env["HF_HUB_OFFLINE"] = "1"
+            self.worker = subprocess.Popen(
+                [str(SPEECH), "-I", str(ROOT / "scripts/jarvis_speech.py")],
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+                encoding="ascii",
+            )
+        self.worker.stdin.write(json.dumps(request) + "\n")
+        self.worker.stdin.flush()
+        line = self.worker.stdout.readline()
+        if not line:
+            raise RuntimeError("Speech worker stopped.")
+        result = json.loads(line)
+        if "error" in result:
+            raise RuntimeError(result["error"])
+        return result
+
+    def close(self):
+        if self.worker is not None:
+            self.worker.stdin.close()
+            try:
+                self.worker.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.worker.kill()
+                self.worker.wait()
+            self.worker.stdout.close()
+            self.worker = None
+
+    def listen(self):
+        import sounddevice as sd
+
+        pcm = bytearray()
+        limit = 16000 * 2 * 45
+
+        def capture(data, frames, timing, status):
+            pcm.extend(bytes(data)[: limit - len(pcm)])
+            if len(pcm) >= limit:
+                raise sd.CallbackStop
+
+        with sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", callback=capture):
+            input("Listening for up to 45 seconds. Press Enter to finish > ")
+        print("Transcribing locally...", flush=True)
+        return self.request(pcm=base64.b64encode(pcm).decode("ascii"))["text"]
+
+    def say(self, text):
+        import winsound
+
+        text = redact(scrub(text))
+        print(f"\nJarvis > {text}\n", flush=True)
+        speech = spoken_text(text)
+        if not speech:
+            return
+        if not self.local:
+            try:
+                data = self.request(speak=speech)["wav"]
+                winsound.PlaySound(base64.b64decode(data), winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+                return
+            except Exception as exc:
+                print(f"British voice unavailable ({exc}). Using Windows speech. Type /edge to retry.")
+                self.local = True
+        try:
+            winsound.PlaySound(windows_wav(speech), winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+        except Exception as exc:
+            print(f"Could not play Windows speech ({type(exc).__name__}). Check the default speakers.")
+
+
+async def chat(text, history):
+    question = Message("user", text)
+    messages = [Message("system", SYSTEM), *history, question]
+    try:
+        provider = get_provider(MODEL, Config())
+        answer = "".join([part async for part in provider.stream(messages, images=(), max_tokens=900)]).strip()
+        if not answer:
+            raise RuntimeError("DeepSeek returned an empty reply.")
+        answer = redact(answer)
+        history.extend([question, Message("assistant", answer)])
+        del history[:-12]
+        return answer
+    finally:
+        await aclose_all()
+
+
+def desktop(task, live, *, controls=None):
+    results = []
+    args = cli.build_parser().parse_args(
+        ["run", "--provider", MODEL, "--decider", "local", "--live" if live else "--dry-run", "--text=" + task]
+    )
+    args.on_result = results.append
+    errors = []
+    args.on_failure = errors.append
+    if controls is not None:
+        if controls.screen is not None:
+            if not controls.screen_authorized:
+                return "Screen access is off."
+            args.yes_live = live
+        args.ask_live = controls.ask_live
+        args.confirm_action = controls.confirm_action
+        args.on_stop_ready = controls.on_stop_ready
+    cli.cmd_run(args)
+    if not results:
+        return redact(errors[-1]) if errors else "The screen task was cancelled or could not start."
+    result = results[0]
+    prefix = "" if live else "Preview only. No actions were taken. "
+    if result.status in {"done", "asked"}:
+        return prefix + (result.summary or "Freefall finished.")
+    if result.status == "unverified":
+        return prefix + "I could not verify this. " + result.summary
+    detail = redact(str(getattr(result, "error", "") or ""))[:240]
+    if detail and controls is not None:
+        controls.post("note", detail)
+    return prefix + f"Freefall stopped with status {result.status}." + (" Check the conversation." if detail else "")
+
+
+def interact(voice):
+    history = []
+    print("\nFREEFALL   /   JARVIS\n")
+    print("Press Enter to start speaking, then Enter to finish. Or type a message.")
+    print("Whisper runs locally. DeepSeek receives conversation text.")
+    print(
+        "Voice output uses Windows."
+        if voice.local
+        else "Microsoft Edge speech receives reply text. /local switches to Windows."
+    )
+    print("/screen previews a task. /live controls the desktop after confirmation.")
+    print("Both screen modes share screen images with DeepSeek. Press Esc twice to stop a task.")
+    print("/voice tests speech. /clear clears chat. /quit exits.\n")
+    voice.say(GREETING)
+    while True:
+        line = input("You > ").strip()
+        command, _, task = line.partition(" ")
+        command = command.lower()
+        if command == "/quit":
+            return
+        if command == "/clear":
+            history.clear()
+            print("Conversation cleared.")
+            continue
+        if command in {"/local", "/edge", "/voice"}:
+            if command != "/voice":
+                voice.local = command == "/local"
+            voice.say(GREETING)
+            continue
+        screen = command in {"/screen", "/live"}
+        if command.startswith("/") and not screen:
+            print("Commands are /voice /local /edge /clear /screen /live /quit")
+            continue
+        text = task.strip() if screen else line
+        if not text:
+            try:
+                text = voice.listen()
+            except Exception as exc:
+                print(f"Voice input failed ({exc}). Check your microphone and local Whisper setup, or type instead.")
+                continue
+            if not text:
+                print("No clear speech detected. Try again.")
+                continue
+            print("Heard >", redact(text))
+        try:
+            if screen:
+                print("This sends screen images and the task to DeepSeek.")
+                if input("Type share to proceed > ").strip() != "share":
+                    continue
+                answer = desktop(text, command == "/live")
+            elif re.fullmatch(r"(?:hey[,!.]?\s+)?jarvis[.!?, ]*", text, re.I):
+                answer = "Yes, sir. How may I help?"
+            else:
+                answer = asyncio.run(chat(text, history))
+        except httpx.HTTPError:
+            answer = "I couldn't reach DeepSeek. Please check the internet connection."
+        except ProviderError as exc:
+            print(redact(str(exc)))
+            answer = {
+                401: "DeepSeek rejected the key. Run Jarvis.cmd --key to replace it.",
+                402: "DeepSeek reports insufficient balance.",
+                429: "DeepSeek is rate limiting requests. Please try again shortly.",
+            }.get(exc.status, "DeepSeek could not answer. Please check the terminal.")
+        except Exception as exc:
+            print(redact(str(exc)))
+            answer = "I couldn't complete that request."
+        voice.say(answer)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--key", action="store_true", help="replace the encrypted DeepSeek key")
+    parser.add_argument("--local", action="store_true", help="use Windows speech instead of Microsoft Edge speech")
+    parser.add_argument("--check", action="store_true", help="send a short text request to DeepSeek")
+    args = parser.parse_args()
+    if args.key:
+        try:
+            replace_key()
+        except ValueError as exc:
+            print(exc)
+            return 1
+        return 0
+    try:
+        configure()
+    except Exception:
+        print("Could not read the encrypted key. Run Jarvis.cmd --key under your Windows account.")
+        return 1
+    if args.check:
+        try:
+            print(asyncio.run(chat("Answer with just the word ready.", [])))
+            return 0
+        except Exception as exc:
+            print("DeepSeek check failed.", type(exc).__name__, redact(str(exc)))
+            return 1
+    voice = Voice(args.local)
+    try:
+        interact(voice)
+    except (KeyboardInterrupt, EOFError):
+        print("\nJarvis closed.")
+    finally:
+        voice.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
