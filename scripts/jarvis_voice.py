@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import threading
 import wave
+from collections import deque
 from contextlib import suppress
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -136,6 +137,16 @@ class Audio:
         self.last_phrase = ""
         self.installing = threading.Lock()
         self.talking = threading.Lock()
+        # Reply ids let a barge-in cut the reply being spoken while other queued results wait their turn.
+        self.rid = 0
+        self.dropped = set()
+        self.unfinished = {}  # reply id: "text" or "stream", oldest first
+        self.started = set()  # reply ids that have begun playing
+        self.cut_at = None
+        self.stops = deque(maxlen=20)  # seconds from interrupt to the speaker going quiet
+        self.recovered = -100.0
+        # Offset from the listener's clock to this process's monotonic clock, set at the ready handshake.
+        self.clock_offset = 0.0
 
     def start(self):
         background(self.record)
@@ -262,15 +273,60 @@ class Audio:
         self.synth = None
         self.post("voice", "Voice unavailable  /  retry")
         self.post("note", f"Speech stopped ({reason}). Retry the selected voice.")
+        if monotonic() - self.recovered > 60 and not self.shutdown.is_set():
+            # One automatic restart a minute, with the same voice. The voice is never switched.
+            self.recovered = monotonic()
+            background(self.recover)
         return None
 
-    def say(self, text):
+    def recover(self):
+        if not self.shutdown.wait(3):
+            self.install()
+
+    def say(self, text, turn=None):
         text = spoken_text(jarvis.redact(jarvis.scrub(text)))
         if text:
-            self.outbox.put((self.epoch, text))
+            self.rid += 1
+            self.unfinished[self.rid] = "text"
+            self.outbox.put((self.epoch, self.rid, text, turn))
+
+    def stream(self, turn=None):
+        """A reply spoken sentence by sentence while the model is still writing it."""
+        self.rid += 1
+        handle = SpeechStream(self, self.rid, self.epoch, turn)
+        self.unfinished[self.rid] = "stream"
+        self.outbox.put((self.epoch, self.rid, handle, turn))
+        return handle
+
+    def stale(self, epoch, rid):
+        return epoch != self.epoch or rid in self.dropped or self.shutdown.is_set()
+
+    def _done(self, rid):
+        self.unfinished.pop(rid, None)
+        self.started.discard(rid)
 
     def interrupt(self):
+        """Stop speaking and drop every queued reply."""
+        self.cut_at = monotonic() if self.playing else None
         self.epoch += 1
+        self.dropped.clear()
+        self.unfinished.clear()
+        self.started.clear()
+
+    def interrupt_current(self):
+        """Stop the reply being heard, or the conversation reply being written. Other results
+        that have not started yet wait until the user has finished speaking, then play."""
+        for rid, kind in list(self.unfinished.items()):
+            if rid in self.started or kind == "stream":
+                self.cut_at = monotonic() if self.playing else None
+                self.dropped.add(rid)
+                self._done(rid)
+                break
+        if len(self.dropped) > 50:
+            self.dropped = set(sorted(self.dropped)[-25:])
+
+    def busy(self):
+        return self.playing or not self.outbox.empty() or not self.playq.empty()
 
     @staticmethod
     def chunks(text):
@@ -284,69 +340,122 @@ class Audio:
                 current = (current + " " + sentence).strip()
         return [*parts, current] if current else parts
 
-    def prepare(self):
-        """Render queued replies sentence by sentence ahead of playback."""
-        while not self.shutdown.is_set():
+    def _queue(self, item):
+        epoch, rid = item[0], item[1]
+        while not self.stale(epoch, rid):
             try:
-                epoch, text = self.outbox.get(timeout=0.25)
+                self.playq.put(item, timeout=0.2)
+                return True
+            except Full:
+                continue
+        return False
+
+    def _pieces(self, source):
+        """Sentences to render: a whole reply split up front, or a stream read as it arrives."""
+        if isinstance(source, str):
+            parts = self.chunks(source)
+            for i, part in enumerate(parts):
+                yield part, source, i == len(parts) - 1
+            return
+        while not self.stale(source.epoch, source.rid):
+            try:
+                part = source.queue.get(timeout=0.25)
             except Empty:
                 continue
-            if epoch != self.epoch or not self.available.wait(timeout=6):
+            if part is None:
+                yield None, source.text, True
+                return
+            yield part, source.text, False
+
+    def prepare(self):
+        """Render queued replies sentence by sentence ahead of playback, in order."""
+        while not self.shutdown.is_set():
+            try:
+                epoch, rid, source, turn = self.outbox.get(timeout=0.25)
+            except Empty:
                 continue
-            parts = self.chunks(text)
-            for i, part in enumerate(parts):
-                if epoch != self.epoch or self.shutdown.is_set():
+            if self.stale(epoch, rid) or not self.available.wait(timeout=6):
+                self._done(rid)
+                continue
+            queued_last = False
+            for part, text, last in self._pieces(source):
+                if self.stale(epoch, rid):
                     break
-                data = self.render(part)
-                if data is None:
+                data = None if part is None else self.render(part)
+                if data is None and part is not None:
                     break
-                while epoch == self.epoch and not self.shutdown.is_set():
-                    try:
-                        self.playq.put((epoch, text, data, i == len(parts) - 1), timeout=0.2)
-                        break
-                    except Full:
-                        continue
+                if turn is not None and data is not None:
+                    turn.setdefault("first_pcm", monotonic())
+                if not self._queue((epoch, rid, text, data, last, turn)):
+                    break
+                queued_last = last
+            if not queued_last:
+                self._done(rid)
 
     def output(self):
         import pythoncom
 
         pythoncom.CoInitialize()
+        stream, shape = None, None
+
+        def finish(abort=False):
+            nonlocal stream, shape
+            if stream is not None:
+                with suppress(Exception):
+                    # Stopping waits for buffered audio; aborting drops it at once.
+                    stream.abort() if abort else stream.stop()
+                    stream.close()
+            stream, shape = None, None
+            if self.playing:
+                self.last_play = monotonic()
+                self.playing = False
+
         try:
             while not self.shutdown.is_set():
                 try:
-                    epoch, text, data, last = self.playq.get(timeout=0.25)
+                    epoch, rid, text, data, last, turn = self.playq.get(timeout=0.12)
                 except Empty:
+                    finish()  # keep the device open only while sentences follow one another
                     continue
-                if epoch != self.epoch:
+                if self.stale(epoch, rid):
                     continue
                 try:
                     # Let a new utterance finish before playing a background task result.
-                    while (start := self.hearing) is not None and monotonic() - start < 34 and epoch == self.epoch:
-                        if self.shutdown.wait(0.03):
-                            return
-                    if epoch != self.epoch:
+                    while (start := self.hearing) is not None and monotonic() - start < 34:
+                        if self.shutdown.wait(0.03) or self.stale(epoch, rid):
+                            break
+                    if self.stale(epoch, rid):
                         continue
-                    with (
-                        wave.open(io.BytesIO(data), "rb") as wav,
-                        sd.RawOutputStream(
-                            samplerate=wav.getframerate(), channels=wav.getnchannels(), dtype="int16", latency="low"
-                        ) as stream,
-                    ):
-                        self.last_phrase = text
-                        self.playing = True
-                        while epoch == self.epoch and (block := wav.readframes(1024)):
-                            stream.write(block)
-                        if epoch != self.epoch:
-                            stream.abort()
-                    if last and epoch == self.epoch:
+                    if data is not None:
+                        self.started.add(rid)
+                        with wave.open(io.BytesIO(data), "rb") as wav:
+                            if shape != (wav.getframerate(), wav.getnchannels()):
+                                finish()
+                                shape = (wav.getframerate(), wav.getnchannels())
+                                stream = sd.RawOutputStream(
+                                    samplerate=shape[0], channels=shape[1], dtype="int16", latency="low"
+                                )
+                                stream.start()
+                            self.last_phrase = text
+                            self.playing = True
+                            while not self.stale(epoch, rid) and (block := wav.readframes(512)):
+                                stream.write(block)
+                                if turn is not None:
+                                    turn.setdefault("first_write", monotonic())
+                        if self.stale(epoch, rid):
+                            finish(abort=True)
+                            if self.cut_at is not None:
+                                self.stops.append(monotonic() - self.cut_at)
+                                self.cut_at = None
+                            continue
+                    if last:
+                        self._done(rid)
                         self.post("spoke", epoch)
                 except Exception as exc:
+                    finish(abort=True)
                     self.post("note", f"Speaker unavailable ({type(exc).__name__}). Check your audio output.")
-                finally:
-                    if self.playing:
-                        self.last_play = monotonic()
-                        self.playing = False
         finally:
+            finish(abort=True)
             pythoncom.CoUninitialize()
 
     def read_events(self, proc):
@@ -359,6 +468,11 @@ class Audio:
             elif "error" in event:
                 self.post("note", "Local recognition error: " + event["error"])
             else:
+                # Put the listener's timestamps on this process's clock, so follow-up windows line up.
+                for key in ("start", "started", "end"):
+                    if isinstance(event.get(key), (int, float)):
+                        event[key] += self.clock_offset
+                event["received"] = monotonic()
                 self.post("sound", event)
 
     @staticmethod
@@ -381,8 +495,11 @@ class Audio:
             try:
                 proc = worker("listen")
                 self.listener = proc
-                if not json.loads(proc.stdout.readline()).get("ready"):
+                hello = json.loads(proc.stdout.readline())
+                if not hello.get("ready"):
                     raise RuntimeError("Whisper couldn't start")
+                if isinstance(hello.get("clock"), (int, float)):
+                    self.clock_offset = monotonic() - hello["clock"]
                 with sd.RawInputStream(
                     device=self.device, samplerate=16000, channels=1, dtype="int16", blocksize=512
                 ) as mic:
@@ -420,3 +537,35 @@ class Audio:
         for proc in (self.listener, self.synth, self.backup):
             if proc:
                 proc.terminate()
+
+
+class SpeechStream:
+    """One reply that is spoken while it is still being written. Pieces are redacted here, so a
+    key that arrives in the stream is never spoken. Bounded: later pieces stay on screen only."""
+
+    LIMIT = 24
+
+    def __init__(self, audio, rid, epoch, turn=None):
+        self.audio, self.rid, self.epoch, self.turn = audio, rid, epoch, turn
+        self.queue = Queue()
+        self.text = ""
+        self.count = 0
+        self.closed = False
+
+    @property
+    def spoken(self):
+        return self.count > 0
+
+    def add(self, text):
+        if self.closed or self.count >= self.LIMIT or self.audio.stale(self.epoch, self.rid):
+            return
+        text = spoken_text(jarvis.redact(jarvis.scrub(text)))
+        if text:
+            self.text = (self.text + " " + text).strip()
+            self.count += 1
+            self.queue.put(text)
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.queue.put(None)

@@ -9,7 +9,7 @@ from collections import deque
 from pathlib import Path
 from queue import Full, Queue
 from threading import Thread, Lock
-from time import monotonic
+from time import perf_counter  # on Windows, the same clock as the widget's monotonic()
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,7 +48,7 @@ def listen():
             sample = jobs.get()
             if sample is None:
                 return
-            start, samples, partial, overlap, length = sample
+            start, samples, partial, overlap, length, end = sample
             if start != probe_start:
                 probe_start, wake_offset = start, 0
             if not partial and wake_offset:
@@ -71,7 +71,7 @@ def listen():
                     and re.search(r"\b(?:jarv[ei]s|jarviss|jarvice|jarvas|jarvus|javis|jervis|jar\s+vis)\b", text, re.I)
                 ):
                     wake_offset = max(0, length - 22_400)
-                send(text=text, start=start, partial=partial, overlap=overlap)
+                send(text=text, start=start, partial=partial, overlap=overlap, end=end)
             except Exception as exc:
                 send(error=type(exc).__name__)
                 if not partial:
@@ -87,7 +87,7 @@ def listen():
     context = np.zeros(64, np.float32)
     next_probe = 0
     overlap = False
-    send(ready=True)
+    send(ready=True, clock=perf_counter())
     while True:
         packet = sys.stdin.buffer.read(1025)
         if len(packet) != 1025:
@@ -104,7 +104,7 @@ def listen():
                 continue
             audio = list(pre)
             pre.clear()
-            started = monotonic()
+            started = perf_counter()
             silence = 0
             voiced = 1
             overlap = packet[0]
@@ -123,12 +123,12 @@ def listen():
         if playing and len(audio) >= next_probe and voiced >= 6 and silence < 10:
             next_probe = len(audio) + 30
             if jobs.empty():
-                jobs.put_nowait((started, np.concatenate(audio[-64:]), True, True, len(audio) * 512))
+                jobs.put_nowait((started, np.concatenate(audio[-64:]), True, True, len(audio) * 512, None))
         if silence < (13 if playing else 20) and len(audio) < 940:
             continue
         if voiced >= 3:
             try:
-                jobs.put_nowait((started, np.concatenate(audio), False, overlap, len(audio) * 512))
+                jobs.put_nowait((started, np.concatenate(audio), False, overlap, len(audio) * 512, perf_counter()))
             except Full:
                 send(error="Recognizer busy")
                 send(text="", start=started)

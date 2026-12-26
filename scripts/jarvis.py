@@ -179,12 +179,19 @@ class Voice:
             print(f"Could not play Windows speech ({type(exc).__name__}). Check the default speakers.")
 
 
-async def chat(text, history):
+async def chat(text, history, on_delta=None):
+    """One chat turn. on_delta sees each streamed piece so speech can start before the reply ends.
+    History gains one user and one assistant entry, and only once the reply is complete."""
     question = Message("user", text)
     messages = [Message("system", SYSTEM), *history, question]
     try:
         provider = get_provider(MODEL, Config())
-        answer = "".join([part async for part in provider.stream(messages, images=(), max_tokens=900)]).strip()
+        parts = []
+        async for part in provider.stream(messages, images=(), max_tokens=900):
+            parts.append(part)
+            if on_delta is not None:
+                on_delta(part)
+        answer = "".join(parts).strip()
         if not answer:
             raise RuntimeError("DeepSeek returned an empty reply.")
         answer = redact(answer)

@@ -281,22 +281,25 @@ def test_speech_interrupt_and_followups(tasks, monkeypatch, tmp_path, interprete
         app.mic = "ready"
         app.jobs.submit = Mock()
         app.audio.last_phrase = "I found an answer to your question."
+        # A reply is playing, and a background result waits behind it.
+        app.audio.unfinished.update({7: "text", 8: "text"})
+        app.audio.started.add(7)
         now = monotonic()
         app.sound(dict(start=now, text="an answer to your question.", overlap=1))
         assert app.wake.until == 0
         app.sound(dict(start=now, text="an answer. Jarvis", partial=True, overlap=1))
-        assert app.audio.epoch == 1
+        assert 7 in app.audio.dropped and 8 not in app.audio.dropped
         assert app.state()[1] == "LISTENING"
         app.jobs.submit.assert_not_called()
         app.sound(dict(start=now, text="an answer. Jarvis, open Chrome", overlap=1))
-        app.jobs.submit.assert_called_once_with("open Chrome")
+        assert [c.args[0] for c in app.jobs.submit.call_args_list] == ["open Chrome"]
         app.sound(dict(start=now + 2, text="Open Calculator", overlap=2))
-        app.jobs.submit.assert_called_with("Open Calculator")
+        assert app.jobs.submit.call_args.args[0] == "Open Calculator"
         app.audio.last_phrase = "Yes, sir?"
         app.sound(dict(start=now + 4, text="Yes, sir.", overlap=1))
         assert app.jobs.submit.call_count == 2
         app.sound(dict(start=now + 5, text="Yes sir, Open Notepad.", overlap=1))
-        app.jobs.submit.assert_called_with("Open Notepad.")
+        assert app.jobs.submit.call_args.args[0] == "Open Notepad."
         assert app.jobs.submit.call_count == 3
         assert app.panel.state() == "withdrawn"
         monkeypatch.setattr(w, "monotonic", lambda: now + 126)

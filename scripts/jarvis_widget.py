@@ -16,14 +16,19 @@ import win32event
 from PIL import ImageTk
 
 import jarvis
+import jarvis_desktop
 from freefall._win32 import ensure_dpi_aware
 from jarvis_desktop import Screen
 from jarvis_art import KEY, badge, frame
-from jarvis_tasks import Jobs, Wake, answer as yes_no, local_answer, WAKE, playback_echo, interrupt_text
+from jarvis_memory import Memory
+from jarvis_tasks import Job, Jobs, Wake, answer as yes_no, local_answer, WAKE, playback_echo, interrupt_text
 from jarvis_tray import Tray, reveal_running
 from jarvis_voice import Audio, PHRASES, background
 
 PREFS = jarvis.ROOT / "runs/jarvis/widget.json"
+MEMORY = jarvis.ROOT / "runs/jarvis/memory.json"
+STOP_ALL = {"stop all", "cancel all", "cancel everything", "stop everything", "stop all tasks", "cancel all tasks"}
+QUIET = {"stop talking", "quiet", "be quiet", "stop speaking", "shush", "silence", "enough"}
 BG, FIELD, INK, ACCENT = "#091521", "#122535", "#dfecf6", "#50dcff"
 
 
@@ -61,7 +66,12 @@ class Companion:
         self.events = queue.Queue()
         self.audio = Audio(self.post)
         self.screen = Screen(self.post)
-        self.jobs = Jobs(self.post, self.screen)
+        self.memory = Memory(MEMORY)
+        self.jobs = Jobs(self.post, self.screen, memory=self.memory)
+        self.jobs.speaker = self.audio
+        self.turns = deque(maxlen=30)
+        self.last_final = None
+        self.listening = False
         self.watch_on = True
         self.tray = None
         self.tray_retry = None
@@ -96,6 +106,7 @@ class Companion:
             elif settings.get("voice") == "piper":
                 self.audio.voice_name = "piper"
             self.jobs.hands_free = not settings.get("ask_steps", False)
+            self.memory.enabled = settings.get("memory") is True
         except (OSError, ValueError, KeyError, TypeError):
             pass
         if self.muted:
@@ -116,6 +127,8 @@ class Companion:
             self.add_tray()
             self.screen.enable(self.watch_on)
             self.audio.start()
+            # Read the Start menu once in the background, so the first app request never waits for it.
+            background(jarvis_desktop.start_apps)
         self.update()
 
     def add_tray(self):
@@ -196,6 +209,16 @@ class Companion:
             )
         m.add_command(label="Unmute microphone" if self.muted else "Mute microphone", command=self.mute)
         m.add_command(label="Return to ready", command=self.ready)
+        tasks = tk.Menu(m, tearoff=False)
+        active = self.jobs.active()
+        m.add_cascade(label=f"Tasks  ({len(active)})" if active else "Tasks", menu=tasks)
+        for job in active:
+            state = "running" if job.status == "running" else "waiting"
+            tasks.add_command(
+                label=f"Cancel task {job.id}:  {job.title}  ({state})", command=lambda j=job: self.cancel_job(j)
+            )
+        if not active:
+            tasks.add_command(label="Nothing running", state="disabled")
         m.add_command(label="Stop all tasks", command=self.stop)
         m.add_separator()
         settings = tk.Menu(m, tearoff=False)
@@ -206,6 +229,19 @@ class Companion:
         )
         self.ask_var = tk.BooleanVar(value=not self.jobs.hands_free)
         settings.add_checkbutton(label="Ask before every desktop step", variable=self.ask_var, command=self.toggle_ask)
+        self.memory_var = tk.BooleanVar(value=self.memory.enabled)
+        settings.add_checkbutton(
+            label="Remember preferences I ask for  (this PC only)", variable=self.memory_var, command=self.toggle_memory
+        )
+        saved = tk.Menu(settings, tearoff=False)
+        settings.add_cascade(label=f"Saved preferences  ({len(self.memory.items)})", menu=saved)
+        for n, item in enumerate(self.memory.items, 1):
+            saved.add_command(label=f"Forget:  {item['text']}", command=lambda i=n: self.forget(i))
+        saved.add_separator()
+        saved.add_command(
+            label="Forget all", command=self.forget_all, state="normal" if self.memory.items else "disabled"
+        )
+        settings.add_command(label="Show diagnostics", command=self.diagnostics)
         mic = tk.Menu(settings, tearoff=False)
         settings.add_cascade(label="Microphone", menu=mic)
         self.device_var = tk.IntVar(value=-1 if self.audio.device is None else self.audio.device)
@@ -250,17 +286,69 @@ class Companion:
         self.probed = None
         self.audio.hearing = None
         self.audio.interrupt()
+        self.jobs.sleep()
 
     def toggle_screen(self):
         self.watch_on = not self.watch_on
         self.screen.enable(self.watch_on)
         if not self.watch_on:
-            self.stop()
+            # Off means off at once: queued and running screen work is cancelled. Chat continues.
+            count = self.jobs.screen_off()
+            self.line("Info", "Screen access is off." + (f" Cancelled {count} screen task(s)." if count else ""))
+            self.audio.say("Screen access is off.")
         self.save()
 
     def toggle_ask(self):
         self.jobs.hands_free = not self.jobs.hands_free
         self.save()
+
+    def toggle_memory(self):
+        self.memory.enabled = not self.memory.enabled
+        self.line(
+            "Info",
+            "Memory is on. Only what you ask me to remember is saved, on this PC."
+            if self.memory.enabled
+            else "Memory is off. Saved preferences stay until you forget them.",
+        )
+        self.save()
+
+    def forget(self, number):
+        self.line("Info", self.memory.forget(str(number)) or "Nothing to forget.")
+        self.save()
+
+    def forget_all(self):
+        self.line("Info", self.memory.handle("forget everything"))
+
+    def cancel_job(self, job):
+        if self.jobs.cancel(job):
+            self.line("Info", f"Cancelled task {job.id}.")
+
+    def diagnostics(self):
+        """Local timings for recent turns, in milliseconds. Nothing is sent anywhere."""
+
+        def median(values):
+            values = sorted(values)
+            return round(values[len(values) // 2] * 1000) if values else None
+
+        def span(a, b):
+            return [t[b] - t[a] for t in self.turns if t.get(a) is not None and t.get(b) is not None]
+
+        rows = {
+            "speech end to transcript": span("speech_end", "transcript"),
+            "transcript to first token": span("transcript", "first_token"),
+            "first token to first audio": span("first_token", "first_pcm"),
+            "transcript to first sound": span("transcript", "first_write"),
+        }
+        parts = [f"{name} {median(v)} ms (n={len(v)})" for name, v in rows.items() if v]
+        if self.audio.stops:
+            parts.append(f"interrupt to silence {median(list(self.audio.stops))} ms (n={len(self.audio.stops)})")
+        self.line("Info", "Timings: " + ("; ".join(parts) if parts else "no voice turns measured yet."))
+        self.line(
+            "Info",
+            f"Mic {self.mic}. Voice {self.voicestatus}. Screen access {'on' if self.watch_on else 'off'}. "
+            f"Memory {'on' if self.memory.enabled else 'off'}. Active tasks {len(self.jobs.active())}.",
+        )
+        self.conversation()
 
     def choose_voice(self, name):
         if self.audio.choose(name):
@@ -292,6 +380,7 @@ class Companion:
                         voice=self.audio.voice_name,
                         device=self.audio.device,
                         ask_steps=not self.jobs.hands_free,
+                        memory=self.memory.enabled,
                         voice_version=2,
                     )
                 )
@@ -352,18 +441,38 @@ class Companion:
         if text:
             self.submit(WAKE.sub("", text, count=1) or "are you there")
 
-    def reply(self, text):
+    def reply(self, text, turn=None):
         self.line("Jarvis", text)
-        self.audio.say(text)
+        self.audio.say(text, turn)
 
-    def submit(self, text):
-        self.audio.interrupt()
+    def submit(self, text, start=None, turn=None, during_speech=None):
+        """One accepted user turn. Speech stops; jobs that are already running keep going."""
+        if during_speech is None:
+            during_speech = self.audio.busy()
+        self.audio.interrupt_current()
         self.line("You", text)
         cmd = text.lower().strip(" !?.,")
-        if self.confirming is not None and (said := yes_no(text)) is not None:
-            self.resolve(said)
-        elif cmd in {"stop", "cancel", "stop all", "cancel everything", "stop everything"}:
+        if self.confirming is not None:
+            said = yes_no(text)
+            # An approval binds to the question on screen: speech that began before it was asked is stale.
+            if said is not None and start is not None and start < self.confirming[3]["shown"]:
+                self.line("Info", "Ignored an answer that began before the question.")
+                return
+            if said is not None:
+                self.resolve(said)
+                return
+            if self.jobs.edit_draft(text):
+                self.line("Info", "Changed the draft. The earlier approval no longer applies.")
+                self.resolve(False, quiet=True)
+                return
+        if cmd in STOP_ALL:
             self.stop()
+        elif cmd in {"stop", "cancel", "jarvis stop"}:
+            # Over speech, "stop" means stop talking. Tasks keep running; "stop all" cancels them.
+            if during_speech:
+                self.audio.interrupt()
+            else:
+                self.stop()
         elif cmd in {"go to sleep", "stand by", "standby", "stop listening", "return to ready"}:
             self.ready()
         elif cmd in {"mute mic", "mute microphone"}:
@@ -374,17 +483,22 @@ class Companion:
                 self.toggle_screen()
         elif cmd in {"test voice", "/voice"}:
             self.reply(PHRASES["here"])
-        elif cmd in {"stop talking", "quiet", "be quiet"}:
-            return
+        elif cmd in QUIET:
+            self.audio.interrupt()
         elif cmd in {"show panel", "show tasks"}:
             self.conversation()
-        elif answer := local_answer(text):
-            self.reply(answer)
+        elif local := local_answer(text):
+            self.reply(local, turn)
+        elif (said := yes_no(text)) is not None and not self.jobs.awaiting and self.jobs.clarify is None:
+            # A yes or no with no question waiting approves nothing and needs no model call.
+            self.reply("Nothing is waiting for approval, sir." if said else "Very well.", turn)
         else:
-            busy = bool(self.jobs.pending)
-            self.jobs.submit(text)
-            if busy:
+            busy = {job.lane for job in self.jobs.active()}
+            job = self.jobs.submit(text, turn=turn)
+            if isinstance(job, Job) and job.lane in busy:
                 self.audio.say(PHRASES["queued"])
+        if turn is not None:
+            self.turns.append(turn)
 
     def sound(self, data):
         if self.muted:
@@ -399,11 +513,15 @@ class Companion:
             # A probe may stop audio, but only the final transcript may submit a request.
             if self.probed != start and interrupt_text(text, spoken):
                 self.probed = start
-                self.audio.interrupt()
+                self.audio.interrupt_current()
                 self.wake.arm(start)
             return
         if self.audio.hearing == start:
             self.audio.hearing = None
+        if start == self.last_final:
+            return  # one submission per utterance: never act on the same speech twice
+        during = bool(overlap) or self.probed == start
+        turn = {"start": start, "speech_end": data.get("end"), "transcript": data.get("received")}
         if overlap:
             tagged = interrupt_text(text, spoken)
             if tagged:
@@ -417,11 +535,19 @@ class Companion:
                 return
         self.probed = None
         request = self.wake.heard(text, start)
+        if request is None and self.confirming is not None and start >= self.confirming[3]["shown"]:
+            # While a question waits, an untagged yes, no or draft change answers it. It does not
+            # open or extend follow-up listening.
+            if yes_no(text) is not None or self.jobs.edit_draft(text, apply=False):
+                self.last_final = start
+                self.submit(text, start, during_speech=during)
+            return
         if request == "":
-            self.audio.interrupt()
+            self.audio.interrupt_current()
             self.audio.say(PHRASES["ready"])
         elif request:
-            self.submit(request)
+            self.last_final = start
+            self.submit(request, start, turn, during_speech=during)
 
     def stop(self):
         self.ready()
@@ -456,20 +582,26 @@ class Companion:
             if gen == self.jobs.generation:
                 self.line("Info", f"Task {n}  /  {mode}")
         elif kind == "finished":
-            gen, n, text = data
+            gen, n, text, *rest = data
             if gen == self.jobs.generation:
                 self.jobs.pending.pop(n, None)
-                self.reply(text)
+                if rest and rest[0]:
+                    self.line("Jarvis", text)  # already spoken while it streamed
+                else:
+                    self.reply(text)
         elif kind == "reply":
             self.reply(data)
+        elif kind == "sleep":
+            self.ready()
+        elif kind == "memory":
+            self.save()
         elif kind == "spoke":
-            # Keep listening for a follow-up after every reply, counted from the end of the speech.
-            if not self.muted:
-                self.wake.arm(monotonic())
+            # Only accepted user turns extend follow-up listening. Jarvis's own replies never do.
+            pass
 
     def ask(self):
         """Show a non-blocking approval card and ask aloud. Yes or no can be spoken or clicked."""
-        gen, title, prompt, spoken, result, done = self.dialogs.popleft()
+        gen, title, prompt, spoken, meta, result, done = self.dialogs.popleft()
         if done.is_set() or gen != self.jobs.generation:
             done.set()
             return
@@ -494,21 +626,23 @@ class Companion:
         card.geometry(
             coords(max(l, min(self.x - card.winfo_width() - 12, r - card.winfo_width())), max(t, self.y - 40))
         )
-        self.confirming = (result, done, card)
+        # The answer must come after this moment, for this card only. Follow-up listening is not extended.
+        meta = {**meta, "shown": monotonic()}
+        self.confirming = (result, done, card, meta)
         self.line("Jarvis", spoken)
-        self.audio.interrupt()
+        self.audio.interrupt_current()
         self.audio.say(spoken)
-        self.wake.arm(monotonic())
 
-    def resolve(self, yes):
+    def resolve(self, yes, quiet=False):
         if self.confirming is None:
             return
-        result, done, card = self.confirming
+        result, done, card, _ = self.confirming
         self.confirming = None
         if not done.is_set():
             result.append(bool(yes))
             done.set()
-            self.line("Info", "Approved." if yes else "Declined.")
+            if not quiet:
+                self.line("Info", "Approved." if yes else "Declined.")
         try:
             card.destroy()
         except tk.TclError:
@@ -524,7 +658,11 @@ class Companion:
             return ("idle", "STARTING") if self.mic == "starting" else ("alert", "MIC OFFLINE")
         if self.audio.playing:
             return "active", "SPEAKING"
-        if monotonic() < self.wake.until:
+        listening = monotonic() < self.wake.until
+        if self.listening and not listening:
+            self.jobs.sleep()  # follow-up listening ended: "it" and "that" no longer refer to anything
+        self.listening = listening
+        if listening:
             return "active", "LISTENING" if not count else f"LISTENING  /  {count}"
         if count:
             return "work", f"WORKING   /   {count}"

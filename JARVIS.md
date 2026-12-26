@@ -9,13 +9,17 @@ Double-click **Jarvis** in the Freefall folder. This shortcut uses pythonw and o
 - **Settings** lets you choose a microphone, test or change the voice and turn on-demand screen access off or on. These settings and the orb position are saved on this PC.
 - **Open conversation** shows a separate text window with recent requests, replies and diagnostic messages. Close it to keep just the orb.
 - **Return to ready** ends follow-up listening. **Mute microphone** closes the input stream. **Stop all tasks** cancels queued work and requests cancellation of active tasks.
+- **Tasks** lists each queued or running task by number. Choose one to cancel only that task.
+- **Settings > Remember preferences I ask for** turns optional memory on or off. It is off until you turn it on. **Saved preferences** lists what is saved and forgets one or all. **Show diagnostics** writes recent local timings and the microphone, voice, screen and memory status to the conversation window.
 - **Exit Jarvis** quits the widget and its audio workers. Hiding the orb leaves the microphone and jobs in their existing states.
 
 ## Voice commands
 
-At **JARVIS / READY**, say **Jarvis**, **Hey Jarvis** or **Hello Jarvis**. Give the command in the same sentence or wait for "Yes, sir?" **LISTENING** accepts follow-ups without another wake word for two minutes after each accepted request. Say **Jarvis** over a reply to interrupt it, then continue with your request. If the speakers are loud, a headset or the noise-cancelling microphone can help.
+At **JARVIS / READY**, say **Jarvis**, **Hey Jarvis** or **Hello Jarvis**. Give the command in the same sentence or wait for "Yes, sir?" **LISTENING** accepts follow-ups without another wake word for two minutes after your last accepted request. Jarvis's own replies, echoes and noise do not extend the two minutes. Say **Jarvis** over a reply to interrupt it, then continue with your request. The interrupted reply is dropped. Results from other tasks wait until you finish speaking, then play. If the speakers are loud, a headset or the noise-cancelling microphone can help.
 
-During that two-minute window, nearby speech can also be interpreted as a command or sent to DeepSeek as chat text. Say **Jarvis, go to sleep** to return to wake-word mode immediately. Use **Mute microphone** for privacy.
+Chat replies are spoken sentence by sentence while DeepSeek is still writing. Links, code blocks and the model's internal ACTION lines are never read aloud. The full reply appears once in the conversation window.
+
+During that two-minute window, nearby speech can also be interpreted as a command or sent to DeepSeek as chat text. Words spoken before "Jarvis," in the same sentence are dropped. Say **Jarvis, go to sleep** or **Thanks, that's all** to return to wake-word mode immediately. Use **Mute microphone** for privacy.
 
 | Say | What happens |
 | --- | --- |
@@ -25,16 +29,46 @@ During that two-minute window, nearby speech can also be interpreted as a comman
 | "What's on my screen?" | Sends one fresh screenshot and the question to DeepSeek. |
 | "Open Chrome and search for Kubernetes." | Opens a Google search URL in Chrome. Google receives the query. |
 | "Control my screen, scroll down." | Starts a live Freefall desktop task. |
-| "Jarvis, stop talking." | Interrupts speech. |
+| "Minimise Notepad." / "Maximise Chrome." / "Restore Notepad." | Changes that window locally, then reads its state back before saying it is done. |
+| "Snap Chrome to the left." / "Move it to the right." | Fills the left or right half of the window's monitor. |
+| "Move Chrome to the other monitor." | Moves it to the left, right, main, other or numbered monitor (numbered left to right). |
+| "Switch to Notepad." / "Bring up the calculator." | Brings an open window to the front, or opens the app if it is not running. |
+| "Open Chrome." then "Move it to the left." then "Now open YouTube in it." | "It" means the app or window used earlier in this conversation. Jarvis asks when it is unsure. |
+| "What are you working on?" | Lists queued and running tasks by number. |
+| "Cancel the second task." / "Cancel task 3." | Cancels one task. Its late result is discarded. |
+| "Actually, use Edge instead." | Changes a waiting search to Edge, or repeats a finished one in Edge. A running task is not changed. |
+| "Jarvis, stop talking." | Interrupts speech. Plain "stop" over a reply does the same and leaves tasks running. |
 | "Jarvis, stop all." | Cancels queued work and requests cancellation of active tasks. |
-| "Jarvis, stop watching my screen." | Disables screen access and stops pending work. |
+| "Jarvis, stop watching my screen." | Disables screen access and cancels queued and running screen tasks. Chat continues. |
 | "Jarvis, mute mic." | Turns off the microphone. Use the menu to unmute. |
 
-Conversation and desktop tasks run independently. Requests of each kind run in order. To correct a running task, stop it and issue a new instruction. Press **Esc twice** to stop an active Freefall desktop task directly. Stopping cannot undo completed actions.
+Conversation and desktop tasks run independently. Requests of each kind run in order, and each task has a number. Window changes, launches and searches run without screenshots. A request Jarvis cannot match to a window, such as "move the mouse to the left", becomes a live desktop task as before. When a request is ambiguous, for example two Chrome windows for "move it left", Jarvis asks which one. Answer "the first one", "the second one" or a name. Press **Esc twice** to stop an active Freefall desktop task directly. Stopping cannot undo completed actions.
+
+## Approvals
+
+Jarvis asks before sending, deleting, paying, entering credentials and closing apps, windows or tabs. Say yes or no, or click. No answer within 60 seconds means no. An answer only counts if you began speaking after the question appeared. Jarvis's own voice, a "yes" inside its reply or a later task cannot approve anything. A WhatsApp approval covers one recipient and the exact message once. Say **Change the message to ...** or **Send it to ... instead** while the question is open, and Jarvis asks again about the new draft. The first approval no longer applies.
+
+When DeepSeek hands a computer task back, Jarvis runs it only if you asked for something on the computer and the task maps to a known operation. It refuses tasks that add sending, deleting, paying, credentials or closing you did not ask for. ACTION text inside quotes, screen content and web pages never starts a task.
+
+## Memory
+
+Memory is off by default. Say **Turn on memory**, or use **Settings > Remember preferences I ask for**. Then Jarvis saves only what you ask it to remember.
+
+| Say | What happens |
+| --- | --- |
+| "Remember that I prefer Edge for searches." | Google searches without a named browser open in Edge. |
+| "Change my search browser to Chrome." | Replaces that preference. |
+| "Remember that I like short answers." | Saves a short note on this PC. Notes are never sent to DeepSeek. |
+| "What do you remember?" | Lists saved preferences with numbers. |
+| "Forget the second one." / "Forget that I prefer Edge." | Removes one preference. |
+| "Clear my memory." | Removes all of them. |
+| "Turn off memory." | Stops using and saving preferences. Saved ones stay until you clear them. |
+
+Jarvis never saves greetings, questions, screen content, audio, screenshots, messages, contacts, codes or passwords. Preferences are stored in **runs/jarvis/memory.json**, which Git ignores.
 
 ## Screen access
 
-Screen access is enabled by default. There is no background capture loop. Chat, local commands, direct launches of the supported apps and simple Google searches do not capture the screen. Screen questions request a single image. Live desktop tasks can send multiple screenshots and task context to DeepSeek as Freefall checks the result of each step. More complex commands, including click, scroll and other desktop instructions, may start a live task automatically. Use **/screen** for a read-only question or **/live** for a desktop task in the conversation window.
+Screen access is enabled by default. There is no background capture loop. Chat, local commands, window changes, direct launches of the supported apps and simple Google searches do not capture the screen. Screen questions request a single image, and the conversation window notes when it is sent. Live desktop tasks can send multiple screenshots and task context to DeepSeek as Freefall checks the result of each step. More complex commands, including click, scroll and other desktop instructions, may start a live task automatically. Use **/screen** for a read-only question or **/live** for a desktop task in the conversation window.
 
 Freefall can move the pointer and type. It still asks for approval on risky steps such as sending and deletion. Close sensitive windows before screen tasks. To prevent screenshots altogether, clear **Settings > Allow on-demand screen access**. Windows may block control of elevated apps. Task logs are under **runs/jarvis**.
 
@@ -59,6 +93,16 @@ The API key is encrypted for this Windows account with DPAPI in the Git-ignored 
 ~~~
 
 The first command sends a short text request to DeepSeek. A DNS error means the API host could not be reached. HTTP 401 indicates a rejected key. HTTP 402 indicates a balance issue. The second command prompts for a replacement key with hidden input.
+
+## Check voice timing
+
+~~~powershell
+.\.venv\speech\Scripts\python.exe scripts\jarvis_bench.py
+~~~
+
+This renders test sentences with Kokoro George and streams the same audio into the local Whisper listener in real time. It uses no microphone, speaker, key or network. It prints the Kokoro cold start and render times, the time from the end of each command to its transcript, and how soon a spoken "Jarvis" is detected during playback. A real microphone and room add delay that it does not measure. Close Jarvis first so the two do not compete for CPU.
+
+If the voice worker stops, Jarvis restarts the same voice once a minute. It never switches voices. If the microphone disappears, Jarvis falls back to the Windows default input and shows **MIC OFFLINE** while it retries.
 
 ## Rebuild on another Windows PC
 
