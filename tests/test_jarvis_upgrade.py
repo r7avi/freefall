@@ -355,7 +355,7 @@ def test_live_guidance_names_no_protected_action(tasks):
         ("click on photos", "live"),
         ("Now click on the photo of the man in yellow", "live"),
         ("ok click images", "live"),
-        ("draw a house in Paint", "live"),
+        ("draw a house in Paint", "draw"),
         ("look at my screen and click the yellow one", "live"),
         ("what's on my screen? click the first result", "live"),
         ("show me images", "live"),

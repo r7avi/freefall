@@ -13,6 +13,7 @@ import httpx
 
 import jarvis
 import jarvis_desktop
+import jarvis_draw
 from jarvis_desktop import SITES, app_request, browser_url, google_search, launch, whatsapp_request
 from jarvis_stream import INLINE, Speakable
 from jarvis_voice import PHRASES, background
@@ -45,7 +46,7 @@ NO = re.compile(
 )
 # A step that commits a send: Return, a typed line break or a Send button. An approval covers one.
 SEND_COMMIT = re.compile(r"\bpress (?:return|enter|ctrl\+return|ctrl\+enter)\b|\\n\"?\s*$|\bsend\b", re.I)
-SCREEN_MODES = {"preview", "live", "whatsapp"}
+SCREEN_MODES = {"preview", "live", "whatsapp", "draw"}
 
 
 def categories(text):
@@ -90,6 +91,8 @@ ACTS = re.compile(
 
 
 def route(text):
+    if jarvis_draw.draw_request(plain(text)):
+        return "draw", text
     if whatsapp_request(text):
         return "whatsapp", text
     if app_request(text):
@@ -1051,6 +1054,8 @@ class Jobs:
         self.approved, self.approved_text, self.approved_name = frozenset(), "", ""
         if mode == "op":
             return self.operation(job.op, job)
+        if mode == "draw":
+            return self.draw(text, generation, job)
         if mode == "whatsapp":
             result = self.whatsapp(text, generation)
             if isinstance(result, str):
@@ -1130,6 +1135,97 @@ class Jobs:
                 self.last_live = (asked, monotonic())  # a stopped task was not done, so nothing follows it
             return result
         return self._capturing(lambda: jarvis.desktop(text, False, controls=self))
+
+    def _gone(self, generation, job):
+        return generation != self.generation or self._screen_stale() or (job is not None and job.status == "cancelled")
+
+    def paint_window(self, generation, job):
+        """Paint in front and maximised, started if needed. None when it never appeared."""
+
+        def find():
+            return next((w for w in self.desk.windows() if w.exe in ALIASES["paint"]), None)
+
+        window = find()
+        if window is None:
+            app = jarvis_desktop.find_app("paint")
+            if app is None:
+                raise OSError("Paint is not installed")
+            jarvis_desktop.launch_app(jarvis_desktop.start_apps()[app])
+            for _ in range(40):
+                if self._gone(generation, job):
+                    return None
+                sleep(0.25)
+                if (window := find()) is not None:
+                    break
+            else:
+                return None
+            sleep(1.0)  # the canvas is drawn a moment after the window appears
+        shown = self.desk.focus(window) or window
+        self.desk.maximize(shown)
+        sleep(0.8)
+        return shown
+
+    def draw(self, text, generation, job=None):
+        """Draw a picture in Paint: DeepSeek designs strokes from the subject alone, one local
+        screenshot finds the canvas, and Freefall draws a few strokes per live task."""
+        subject = jarvis_draw.draw_request(plain(text)) or plain(text)
+        if self.screen is not None and not self.screen_authorized:
+            return "Screen access is off. Enable it in the tray menu."
+        self.post("note", f"Designing a drawing of {subject}. Only these words go to DeepSeek.")
+        try:
+            strokes = asyncio.run(jarvis_draw.design(subject))
+        except (ValueError, KeyError, TypeError):
+            return self._draw_freely(subject, generation, job)
+        if self._gone(generation, job):
+            return PHRASES["cancelled"]
+        try:
+            window = self.paint_window(generation, job)
+        except (OSError, KeyError):
+            return "I couldn't open Paint. Check that it is installed."
+        if window is None:
+            return PHRASES["cancelled"] if self._gone(generation, job) else "Paint didn't open in time."
+        self.context.window, self.context.app, self.context.exe = window, "Paint", window.exe
+        # The live agent picks the Pencil by looking at the toolbar. Drawn with the selection or a
+        # shape tool, every stroke became a box.
+        self.screen_text = jarvis_draw.PICK_PENCIL
+        ready = self._capturing(lambda: jarvis.desktop(jarvis_draw.PICK_PENCIL, True, controls=self))
+        if self._gone(generation, job):
+            return PHRASES["cancelled"]
+        if ready.startswith(("Freefall stopped", "The screen task was cancelled", "Screen access is off")):
+            return "I couldn't pick the pencil in Paint. " + ready
+        try:
+            image = self._capturing(self.screen.image)  # local only: never sent anywhere
+        except (PermissionError, OSError, AttributeError):
+            image = None
+        canvas = jarvis_draw.find_canvas(image) if image is not None else None
+        if canvas is None:
+            self.post("note", "Couldn't find Paint's canvas, so the desktop agent draws it freehand.")
+            return self._draw_freely(subject, generation, job)
+        placed = jarvis_draw.place(strokes, canvas, image.width / image.height)
+        parts = jarvis_draw.tasks(subject, placed)
+        self.post("note", f"Drawing {subject}: {len(strokes)} strokes in {len(parts)} parts. Press Esc twice to stop.")
+        for n, part in enumerate(parts, 1):
+            if self._gone(generation, job):
+                return PHRASES["cancelled"]
+            self.screen_text = part
+            result = self._capturing(lambda part=part: jarvis.desktop(part, True, controls=self))
+            if result.startswith(("Freefall stopped", "The screen task was cancelled", "Screen access is off")):
+                return f"I stopped after part {n - 1} of {len(parts)}. {result}"
+        self.last_live = (text, monotonic())
+        self._visual("verified")
+        return f"I've drawn {subject} in Paint."
+
+    def _draw_freely(self, subject, generation, job):
+        """No design or no canvas: the live agent draws, with the way to draw curves spelled out."""
+        if self._gone(generation, job):
+            return PHRASES["cancelled"]
+        task = (
+            f"Open Paint and draw {subject} with the Pencil tool. Draw each curve as one stroke: move to its "
+            "start, hold mouse, then about 10 to 20 move lines along the curve, then release mouse. Draw at most "
+            "5 strokes per turn and keep what is already drawn: never undo or clear it. Outline first, then features."
+        )
+        self.screen_text = task
+        return self._capturing(lambda: jarvis.desktop(task, True, controls=self))
 
     def follow_on(self, text):
         """The task with the last live request for context, when it finished in the last two minutes,

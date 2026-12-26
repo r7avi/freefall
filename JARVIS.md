@@ -33,7 +33,7 @@ During that two-minute window, nearby speech can also be interpreted as a comman
 | "Control my screen, scroll down." | Starts a live Freefall desktop task. |
 | "Click on images." / "Click the photo of the man in yellow." | A live desktop task looks at the screen and clicks what you describe. |
 | "Now click the second one." | Within two minutes of a live task, the next one is told what the last one did. |
-| "Draw a house in Paint." | Opens Paint and draws with the mouse. |
+| "Draw an elephant." / "Open Paint and draw a cat." | DeepSeek plans and designs a line drawing from the words alone (no screenshot). Jarvis opens Paint, the desktop agent picks the Pencil, Jarvis finds the canvas in one screenshot that stays on this PC, and Freefall draws the curves with the mouse, four strokes at a time. Esc twice stops it. |
 | "Look at my screen and click the first result." | A screen question that asks for an action becomes a live task. |
 | "Minimise Notepad." / "Maximise Chrome." / "Restore Notepad." | Changes that window locally, then reads its state back before saying it is done. |
 | "Snap Chrome to the left." / "Move it to the right." | Fills the left or right half of the window's monitor. |
@@ -52,7 +52,7 @@ Conversation and desktop tasks run independently, and the newest request wins. A
 
 ## Approvals
 
-Jarvis asks before sending, deleting, paying, entering credentials and closing apps, windows or tabs. Say yes or no, or click. No answer within 60 seconds means no. An answer only counts if you began speaking after the question appeared. Jarvis's own voice, a "yes" inside its reply or a later task cannot approve anything. A WhatsApp approval covers one recipient and the exact message once. Say **Change the message to ...** or **Send it to ... instead** while the question is open, and Jarvis asks again about the new draft. The first approval no longer applies.
+Jarvis asks before sending, deleting, paying, entering credentials and closing apps, windows or tabs. Say yes or no, or click. Clicking Yes on the card counts as the answer, not as you taking over the mouse. No answer within 60 seconds means no. An answer only counts if you began speaking after the question appeared. Jarvis's own voice, a "yes" inside its reply or a later task cannot approve anything. A WhatsApp approval covers one recipient and the exact message once. Say **Change the message to ...** or **Send it to ... instead** while the question is open, and Jarvis asks again about the new draft. The first approval no longer applies.
 
 When DeepSeek hands a computer task back, Jarvis runs it only if you asked for something on the computer. A task that matches no local operation becomes a live desktop task, which looks at the screen to work out what to click. It refuses tasks that add sending, deleting, paying, credentials or closing you did not ask for. ACTION text inside quotes, screen content and web pages never starts a task.
 

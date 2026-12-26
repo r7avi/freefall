@@ -109,6 +109,13 @@ REJECTED_FEEDBACK = "Your last line was rejected and did not run; re-check the s
 # those keys are still the answer; any other key is a takeover.
 ANSWER_KEY = "user key_down"
 ANSWER_GRACE_S = 0.1
+# A host app's own approval card (answer_pid) is answered with the mouse: the
+# moves and the click on Yes are the answer, not a takeover, while the card is
+# open and for HOST_ANSWER_GRACE_S after a person answered it (the button's
+# release, the hand leaving the button). An answer quicker than
+# HOST_HUMAN_ANSWER_S came from the host itself (hands-free): no grace.
+HOST_ANSWER_GRACE_S = 0.5
+HOST_HUMAN_ANSWER_S = 0.25
 RETURN_KEYCODES = frozenset({0x0D}) if sys.platform == "win32" else frozenset({36, 76})
 # The sink saw a stop after its last await before posting the line: the
 # line was never sent (server/dispatch.py WireSink.execute).
@@ -1021,9 +1028,25 @@ class Brain:
         # other key at or after the close is a takeover.
         return at < self._answered_t or (keycode in RETURN_KEYCODES and at - self._answered_t < ANSWER_GRACE_S)
 
+    def _answers_host_card(self, at: float) -> bool:
+        """Was input at `at` the user answering the host's own approval card
+        (`answer_pid` set)? Mouse and keys alike, from when it opened until
+        HOST_ANSWER_GRACE_S after a person answered it."""
+        if self.answer_pid is None or at < self._asked_t:
+            return False
+        if self._answering:
+            return True
+        human = self._answered_t - self._asked_t >= HOST_HUMAN_ANSWER_S
+        return human and at - self._answered_t < HOST_ANSWER_GRACE_S
+
     def interrupt(self, reason: str = "user input", keycode: int | None = None, at: float | None = None) -> None:
         """Called from the input monitor (on the loop) when the user takes
         over. `at`: time.monotonic when the key was pressed (None: now)."""
+        if reason.startswith("user") and self._answers_host_card(time.monotonic() if at is None else at):
+            # Clicking Yes on the host's card is the answer. As a takeover it
+            # skipped the approved line, and the planner asked again forever.
+            self._log("interrupt_ignored", reason=reason)
+            return
         if reason == ANSWER_KEY and self._answers_prompt(keycode, time.monotonic() if at is None else at):
             # The user is typing the answer to a terminal confirmation (y,
             # Return), or its Return arrived late: not a takeover. The kill

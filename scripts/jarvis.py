@@ -83,6 +83,8 @@ def configure():
         FREEFALL_DATA_DIR=str(ROOT / "runs/jarvis"),
         # Spoken tasks chain several steps (open, search, pick a result): room for them. Esc twice stops.
         FREEFALL_MAX_SECONDS=str(LIVE_SECONDS),
+        # Room for a turn of drawing strokes (about 90 short lines) without the reply being cut off.
+        FREEFALL_MAX_TOKENS="1400",
         FREEFALL_RUNS_DIR=str(ROOT / "runs/jarvis"),
     )
 

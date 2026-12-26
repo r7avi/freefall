@@ -36,6 +36,9 @@ ALIASES = {
     "firefox": ("firefox.exe",),
     "terminal": ("windowsterminal.exe",),
     "settings": ("systemsettings.exe",),
+    "paint": ("mspaint.exe",),
+    "ms paint": ("mspaint.exe",),
+    "microsoft paint": ("mspaint.exe",),
 }
 BROWSERS = {"chrome.exe": "Chrome", "msedge.exe": "Edge"}
 # Shell surfaces that look like windows but are not apps. Store apps stay: they live in ApplicationFrameHost.

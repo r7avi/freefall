@@ -311,6 +311,13 @@ class Screen:
         image = make_backend("mss").grab(display, 1280)
         return Frame(jpeg=encode_jpeg(image, 75), width=image.width, height=image.height, t=0, display=display)
 
+    def image(self):
+        """One screenshot for a local check (where Paint's canvas is). It is never sent anywhere."""
+        with self.lock:
+            if not self.enabled:
+                raise PermissionError("Screen is off")
+        return make_backend("mss").grab(pick_display(0), 1280)
+
     def current(self):
         with self.lock:
             if not self.enabled:

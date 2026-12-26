@@ -1207,3 +1207,34 @@ def test_a_host_never_types_into_itself():
     brain.answer_pid = TERMINAL
     t = dispatch(brain, 'type "hello"')
     assert sink.sent == [] and t.extra["error"] == TARGET_NOT_IN_FRONT
+
+
+def _card_brain(answer_pid, delay):
+    """A brain whose host shows its own card: the user moves the mouse to Yes
+    and clicks it while the card is open (or the host answers at once)."""
+    holder = {}
+
+    async def confirm(cmd, verdict):
+        await asyncio.sleep(delay)
+        brain = holder["brain"]
+        brain.interrupt("user mouse_move")
+        brain.interrupt("user mouse_down")
+        return True
+
+    brain, gate, sink, ks = build(risk=4, confirm=confirm)
+    holder["brain"] = brain
+    brain.answer_pid = answer_pid
+    return brain, sink
+
+
+def test_clicking_yes_on_the_hosts_card_is_the_answer_not_a_takeover():
+    """Jarvis: "close this tab" asked, the user clicked Yes, and the click
+    counted as taking over, so the approved ctrl+w was skipped and asked again
+    every turn. On the host's own card the click is the answer."""
+    brain, sink = _card_brain(TERMINAL, 0.3)
+    dispatch(brain, "press ctrl+w")
+    assert sink.sent == [("press ctrl+w", False)]
+    # A terminal prompt (no answer_pid): mouse input is still a takeover.
+    brain, sink = _card_brain(None, 0.3)
+    dispatch(brain, "press ctrl+w")
+    assert sink.sent == []
