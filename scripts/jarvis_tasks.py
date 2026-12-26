@@ -367,6 +367,10 @@ class Jobs:
         self.screen_generation, self.screen_text, self.screen_job = 0, "", None
         # A WhatsApp message waiting for its recipient or text: [name, message, deadline].
         self.awaiting = None
+        # Animated cursor effects, set by the widget: visual(kind, at=None, **coordinates). Never text.
+        self.visual = None
+        # Called with True before screenshots are taken and False after (pauses effects if needed).
+        self.on_capture = None
         for name in self.queues:
             background(self.run, name)
 
@@ -804,6 +808,25 @@ class Jobs:
             self.confirm, "Allow this action?", step + "\n\n" + verdict.reason, spoken_question(step, verdict.reason)
         )
 
+    def on_posted(self, ev):
+        """Freefall posted one live input event. Mirror it as a visual effect: kinds and coordinates only."""
+        if self.visual is None:
+            return
+        for kind, data in visual_events(ev):
+            self.visual(kind, **data)
+
+    def verified(self):
+        """Freefall verified the task's result."""
+        if self.visual is not None:
+            self.visual("verified")
+
+    def _visual(self, kind, **data):
+        if self.visual is not None:
+            try:
+                self.visual(kind, **data)
+            except Exception:
+                pass
+
     def on_stop_ready(self, stop):
         self.stop_screen = stop
         if self._screen_stale():
@@ -935,6 +958,7 @@ class Jobs:
             done = getattr(self.desk, action)(window)
         if done is None:
             return f"I couldn't confirm that {app} changed. Windows may have blocked it."
+        self._visual("verified")  # the change was read back from Windows
         self.context.window, self.context.app, self.context.exe = done, app, None if hosted else done.exe
         return DONE[action].format(app, where) if action == "snap" else DONE[action].format(app)
 
@@ -959,6 +983,7 @@ class Jobs:
                 return f"I couldn't start {browser}. Check its Windows installation."
             self.context.opened(browser)
             self.context.search = url
+            self._visual("submit", at="orb")  # a direct URL search has no visible field
             return f"Searching {site} in {browser}." if site == "Google" else "Here it is on YouTube."
         if mode in {"app", "search"}:
             name, rest = app_request(text) if mode == "app" else ("Chrome", text)
@@ -982,6 +1007,7 @@ class Jobs:
                 elif query:
                     launch(name, query=query)
                     self.context.opened(name)
+                    self._visual("submit", at="orb")
                     return f"Searching Google in {name}."
                 elif url:
                     launch(name, url=url)
@@ -1000,14 +1026,24 @@ class Jobs:
             if not self.screen_authorized:
                 return "Screen access is off. Enable it in the tray menu."
             if mode == "preview":
-                return asyncio.run(self.preview(generation, text))
+                return self._capturing(lambda: asyncio.run(self.preview(generation, text)))
         elif mode == "preview" and not self.confirm("Share your screen?", "Send a preview to DeepSeek?\n\n" + text):
             return PHRASES["cancelled"]
         if generation != self.generation or self._screen_stale():
             return PHRASES["cancelled"]
         if mode == "live":
             self.post("note", "Live task: screenshots go to DeepSeek while it runs. Press Esc twice to stop.")
-        return jarvis.desktop(text, mode == "live", controls=self)
+        return self._capturing(lambda: jarvis.desktop(text, mode == "live", controls=self))
+
+    def _capturing(self, work):
+        hook = self.on_capture
+        if hook is not None:
+            hook(True)
+        try:
+            return work()
+        finally:
+            if hook is not None:
+                hook(False)
 
     def chat_job(self, job):
         result, spoken = asyncio.run(self.answer(job.generation, job.text, job))
@@ -1081,6 +1117,29 @@ class Jobs:
         for task in (self.chat_task, self.preview_task):
             if task and not task.done():
                 self._cancel_task(task)
+
+
+def visual_events(ev):
+    """Visual events for one posted OSEvent: clicks, wheel steps and typing, as (kind, data) pairs.
+    Typed text is reduced here to "a word boundary happened" and dropped; it never leaves this function."""
+    kind = getattr(ev, "kind", None)
+    x, y = getattr(ev, "x", None), getattr(ev, "y", None)
+    at = {"x": x, "y": y} if x is not None and y is not None else {}
+    if kind == "mouse_down":
+        return [("down", dict(at, button=ev.button or "left"))]
+    if kind == "mouse_up":
+        return [("up", dict(at, button=ev.button or "left"))]
+    if kind == "scroll":
+        out = []
+        if getattr(ev, "dy", 0):
+            out.append(("wheel", dict(at, delta=int(ev.dy) * 120)))
+        if getattr(ev, "dx", 0):
+            out.append(("wheel", dict(at, delta=-int(ev.dx) * 120, horizontal=True)))
+        return out
+    if kind == "unicode":
+        boundary = any(c.isspace() for c in (getattr(ev, "text", "") or ""))
+        return [("type", {})] + ([("word", {})] if boundary else [])
+    return []
 
 
 INTERRUPT = re.compile(r"\b" + NAME + r"\b", re.I)

@@ -1008,6 +1008,7 @@ async def _run_async(args, cfg: Config) -> int:
         on_stop_ready(killswitch.trigger)
     exec_backend = make_input_backend(live)
     executor = Executor(exec_backend, clock, killswitch, live=live)
+    executor.on_posted = getattr(args, "on_posted", None)
     call_soon = asyncio.get_running_loop().call_soon_threadsafe
 
     def capture_lost() -> None:

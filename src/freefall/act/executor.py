@@ -50,6 +50,9 @@ class Executor:
         self.killswitch = killswitch or KillSwitch()
         self.live = live
         self.user_event_count: Callable[[], int] | None = None
+        # Optional observer for each live event once it has been posted (a host's visual effects).
+        # Called on this thread; it must be tiny and must not raise into the input path.
+        self.on_posted: Callable[[OSEvent], None] | None = None
         self.held = HeldState()
         # Where the last posted pointer event went, and where the held mouse
         # button went down: release_all lets go there.
@@ -117,6 +120,11 @@ class Executor:
                 break
             self.backend.post(ev)
             posted = index
+            if self.live and self.on_posted is not None:
+                try:
+                    self.on_posted(ev)
+                except Exception:
+                    pass  # decoration never affects input
             if self.live and ev.kind == "unicode":
                 # Backends pace each chunk synchronously. Let queued stops run
                 # before the next chunk or a following command such as Enter.

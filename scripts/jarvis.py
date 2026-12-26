@@ -218,10 +218,14 @@ def desktop(task, live, *, controls=None):
         args.ask_live = controls.ask_live
         args.confirm_action = controls.confirm_action
         args.on_stop_ready = controls.on_stop_ready
+        if hasattr(controls, "on_posted"):
+            args.on_posted = controls.on_posted
     cli.cmd_run(args)
     if not results:
         return redact(errors[-1]) if errors else "The screen task was cancelled or could not start."
     result = results[0]
+    if live and result.status == "done" and hasattr(controls, "verified"):
+        controls.verified()  # Freefall checked the result: the completion flourish may play
     prefix = "" if live else "Preview only. No actions were taken. "
     if result.status in {"done", "asked"}:
         return prefix + (result.summary or "Freefall finished.")

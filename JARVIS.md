@@ -50,6 +50,42 @@ Jarvis asks before sending, deleting, paying, entering credentials and closing a
 
 When DeepSeek hands a computer task back, Jarvis runs it only if you asked for something on the computer and the task maps to a known operation. It refuses tasks that add sending, deleting, paying, credentials or closing you did not ask for. ACTION text inside quotes, screen content and web pages never starts a task.
 
+## Animated cursor
+
+While Jarvis runs, the Windows pointer becomes a themed, animated pointer, and a transparent effects layer animates your own mouse and Jarvis's actions. It is on by default with **Solar Comet**. Your choices, including Off, are saved in **runs/jarvis/widget.json**.
+
+**Activation.** At launch Jarvis starts the effects process. That process starts a separate recovery helper, which records your current cursors. Only then are the arrow, text, link, busy, working-in-background, move, unavailable and four resize pointers replaced. Precision, help, pen and other special pointers stay native. The replacement lasts for this session only. Jarvis changes no registry value, cursor scheme, pointer speed or other Windows setting. Exiting Jarvis or turning the feature off restores your pointer at once.
+
+**Themes.** Solar Comet (ivory spear, flame fins, glowing core), Rubber Tide (vermilion pointer with a hollow heel), Spiral Gale (leaf dart with three air vanes) and Violet Storm (dark crystal with a split shard). Each theme has 18 effects: idle, slow travel, fast sweep, sharp turn, sudden stop, button hover, press, release, double-click, right-click, scroll, drag, drop, typing burst, word boundary, search submit, button activation and verified completion. All 72 are listed in **scripts/cursorfx/manifest.json**.
+
+**Controls.** Right-click the orb or click the tray icon, then **Cursor & Effects**: On/Off, themed pointer, the four themes, cursor size, trail length, effect strength, typing effects, reduced motion, pause in fullscreen apps, **Restore Windows Cursor**, **Preview effects** and **More options** (frame rate and the emergency shortcut). A theme change applies at once and does not interrupt tasks or speech.
+
+**Emergency restore.** Press **Ctrl+Alt+Shift+C** (change it under **More options**; Jarvis checks that no other app holds it). The recovery helper handles the shortcut, so it works even if Jarvis or the effects process stops responding. The helper also restores your pointer if the effects process crashes, stalls for 5 seconds or is ended from Task Manager, including **End process tree**. From a terminal, run `.\Jarvis.cmd --restore-cursor`. Signing out of Windows always restores the cursors.
+
+**What it observes.** Pointer position, mouse button and wheel transitions (Raw Input, delivered after the fact), and accessibility notifications for focus, caret position, value changes and button invocation. It never reads text, field values, key codes or the clipboard. A word boundary is "Space is held while the caret moved after an edit", and a search submit is "Enter held in a search field, followed by a focus or title change". Password, PIN, payment, credential and unidentified fields get no typing effects. Chrome, Edge and Firefox are not queried through accessibility, so typing and button effects in browsers appear only for Jarvis's own actions. Nothing is stored or sent anywhere.
+
+**Jarvis's actions.** Clicks, wheel steps and typing that Freefall successfully posts play the same effects. Typed text is reduced to "a word boundary happened" before it leaves the executor's callback. A direct Google or YouTube search plays the submit effect at the orb. The completion effect plays only when Freefall verified a task or Windows confirmed a window change.
+
+**Screenshots.** The effects layer is excluded from screen capture (WDA_EXCLUDEFROMCAPTURE), so Freefall's screenshots and vision feedback never contain it. Windows does not include the pointer in captures either.
+
+**Pauses.** The themed pointer steps aside on the lock screen, UAC and other protected desktops, during sleep, in exclusive fullscreen apps (unless you turn that pause off) and with High Contrast on. Effects pause while an app hides or locks the pointer. If you choose a new cursor scheme in Windows Settings, Jarvis keeps your new scheme and continues with effects only.
+
+**Fallback.** If the recovery helper cannot start or a pointer cannot be created, Jarvis keeps the Windows pointer and runs effects only. The menu shows **Status: Effects only (Windows pointer)** with the reason under **More options**.
+
+**Preview.** **Preview effects** opens a local window. Choose any of the 72 effects by name, replay a whole theme, compare one effect across all four themes, run a demo path, or use the sandbox: a sample button, a drag chip and a dummy search box. The preview never moves your pointer, changes the system cursor, types into other apps or searches the web. Run it directly with `.\.venv\Scripts\pythonw.exe scripts\cursorfx\preview.py`.
+
+**Testing.**
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_cursorfx.py tests\test_cursorfx_lifecycle.py tests\test_jarvis_cursor.py
+.\.venv\Scripts\python.exe scripts\cursorfx\crashtest.py   # real helper processes in dry mode: no cursor changes
+.\.venv\Scripts\python.exe scripts\cursorfx\bench.py       # frame cost, CPU, memory, input-to-effect delay
+~~~
+
+**Limitations.** The pointer stays rigid so its tip is exact. Stretch and squash are drawn by the effects layer behind it. Typing and button effects depend on apps reporting carets and invoke events. Many Win32 and UWP apps do, but browsers and some custom editors do not. Python draws the effects, so busy effects use roughly a third to a half of one CPU core while they play. Rendering sleeps when nothing is animating.
+
+**Removal.** Turn **Animated cursor** off in the menu. To remove the feature, delete **scripts/cursorfx** and **scripts/jarvis_cursor.py** and the `jarvis_cursor` lines in **scripts/jarvis_widget.py**. Cached animated cursor files are under **%LOCALAPPDATA%\cursorfx** and can be deleted.
+
 ## Memory
 
 Memory is off by default. Say **Turn on memory**, or use **Settings > Remember preferences I ask for**. Then Jarvis saves only what you ask it to remember.

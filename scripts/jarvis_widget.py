@@ -16,6 +16,7 @@ import win32event
 from PIL import ImageTk
 
 import jarvis
+import jarvis_cursor
 import jarvis_desktop
 from freefall._win32 import ensure_dpi_aware
 from jarvis_desktop import Screen
@@ -93,6 +94,7 @@ class Companion:
         root.attributes("-transparentcolor", KEY, "-topmost", True)
         left, top, right, bottom = work_area(0, 0)
         x, y = right - 196, bottom - 230
+        settings = {}
         try:
             settings = json.loads(PREFS.read_text())
             x, y = int(settings["x"]), int(settings["y"])
@@ -111,6 +113,11 @@ class Companion:
             pass
         if self.muted:
             self.audio.pause.set()
+        self.cursor = jarvis_cursor.Cursor(
+            jarvis_cursor.load(settings), note=lambda text: self.post("note", text), save=self.save
+        )
+        self.jobs.visual = self.cursor.visual
+        self.jobs.on_capture = self.cursor.capture
         self.canvas = tk.Canvas(root, width=160, height=190, bg=KEY, bd=0, highlightthickness=0, cursor="hand2")
         self.canvas.pack()
         self.orb = self.canvas.create_image(0, 0, anchor="nw")
@@ -127,6 +134,7 @@ class Companion:
             self.add_tray()
             self.screen.enable(self.watch_on)
             self.audio.start()
+            self.cursor.start()
             # Read the Start menu once in the background, so the first app request never waits for it.
             background(jarvis_desktop.start_apps)
         self.update()
@@ -221,6 +229,7 @@ class Companion:
             tasks.add_command(label="Nothing running", state="disabled")
         m.add_command(label="Stop all tasks", command=self.stop)
         m.add_separator()
+        m.add_cascade(label="Cursor & Effects", menu=self.cursor.menu(m, self.root))
         settings = tk.Menu(m, tearoff=False)
         m.add_cascade(label="Settings", menu=settings)
         self.screen_var = tk.BooleanVar(value=self.watch_on)
@@ -366,13 +375,20 @@ class Companion:
         l, t, r, b = work_area(x + 80, y + 95)
         self.x, self.y = max(l, min(x, r - 160)), max(t, min(y, b - 190))
         self.root.geometry("160x190" + coords(self.x, self.y))
+        self.cursor.orb = (self.x + 80, self.y + 80)
 
     def save(self):
         try:
             PREFS.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                kept = json.loads(PREFS.read_text())  # keep fields this version does not know about
+                kept = kept if isinstance(kept, dict) else {}
+            except (OSError, ValueError):
+                kept = {}
             PREFS.write_text(
                 json.dumps(
                     dict(
+                        kept,
                         x=self.x,
                         y=self.y,
                         muted=self.muted,
@@ -382,6 +398,7 @@ class Companion:
                         ask_steps=not self.jobs.hands_free,
                         memory=self.memory.enabled,
                         voice_version=2,
+                        cursor=self.cursor.prefs,
                     )
                 )
             )
@@ -711,6 +728,7 @@ class Companion:
             self.tray = None
         self.screen.enable(False)
         self.jobs.stop()
+        self.cursor.close()
         self.audio.close()
         self.save()
         self.root.destroy()
@@ -743,6 +761,7 @@ def main():
         root.mainloop()
     finally:
         app.screen.enable(False)
+        app.cursor.close()
         app.audio.close()
         win32api.CloseHandle(mutex)
 
