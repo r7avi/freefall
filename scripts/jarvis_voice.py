@@ -5,19 +5,21 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
 import wave
 from contextlib import suppress
 from pathlib import Path
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 from time import monotonic
 
 import httpx
 import sounddevice as sd
 
 import jarvis
+import jarvis_kokoro
 from jarvis import ROOT, SPEECH, spoken_text
 from jarvis_kokoro import setup_george
 
@@ -48,8 +50,10 @@ def clean_env():
 
 
 def worker(mode):
+    # Ryan is the only online voice, so it runs in the speech worker rather than the offline audio worker.
+    script = "scripts/jarvis_speech.py" if mode == "ryan" else "scripts/jarvis_audio.py"
     return subprocess.Popen(
-        [str(SPEECH), "-I", str(ROOT / "scripts/jarvis_audio.py"), mode],
+        [str(SPEECH), "-I", str(ROOT / script), mode],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -120,9 +124,10 @@ class Audio:
         self.device = None
         self.restart = threading.Event()
         self.outbox = Queue()
-        self.listener = self.synth = None
+        self.listener = self.synth = self.backup = None
         self.epoch = 0
-        self.voice_name = "george"
+        self.voice_name = "ryan"
+        self.playq = Queue(maxsize=3)
         self.cache = None
         self.available = threading.Event()
         self.playing = False
@@ -134,6 +139,7 @@ class Audio:
 
     def start(self):
         background(self.record)
+        background(self.prepare)
         background(self.output)
         background(self.install)
 
@@ -150,20 +156,28 @@ class Audio:
         try:
             if name == "george":
                 setup_george(report, clean_env(), self.shutdown)
-            else:
+            elif name == "piper":
                 setup_pack(report)
             if self.shutdown.is_set():
                 return
-            report("Loading George" if name == "george" else "Loading Piper")
-            proc = worker("george" if name == "george" else "speak")
-            cache = PACK / ("kokoro-bm-george-v1-097" if name == "george" else "phrases-" + HASH[:8])
+            report({"george": "Loading George", "piper": "Loading Piper", "ryan": "Loading Ryan"}[name])
+            proc = worker({"george": "george", "piper": "speak", "ryan": "ryan"}[name])
+            cache = (
+                PACK
+                / {"george": "kokoro-bm-george-v1-097", "piper": "phrases-" + HASH[:8], "ryan": "ryan-en-gb-v1"}[name]
+            )
             cache.mkdir(parents=True, exist_ok=True)
             for label, phrase in PHRASES.items():
                 if self.shutdown.is_set():
                     return
                 dest = cache / (label + ".wav")
-                if not dest.exists() or label == "ready":
-                    data = self.synthesize(proc, phrase)
+                if not dest.exists() or (label == "ready" and name != "ryan"):
+                    try:
+                        data = self.synthesize(proc, phrase)
+                    except ValueError:
+                        if name != "ryan":
+                            raise
+                        continue  # Offline: Ryan phrases are rendered later, with Kokoro as the fallback.
                     tmp = dest.with_suffix(".tmp")
                     tmp.write_bytes(data)
                     tmp.replace(dest)
@@ -172,7 +186,11 @@ class Audio:
                     self.synth.terminate()
                 self.cache = cache
                 self.synth, proc = proc, None
-            report("Kokoro  /  George" if name == "george" else "Piper  /  English UK")
+            report(
+                {"george": "Kokoro  /  George", "piper": "Piper  /  English UK", "ryan": "Ryan  /  Microsoft neural"}[
+                    name
+                ]
+            )
         except Exception as exc:
             report("Voice unavailable  /  retry")
             self.post(
@@ -195,7 +213,7 @@ class Audio:
         return base64.b64decode(result["audio"])
 
     def choose(self, name):
-        if self.installing.locked() or name not in {"george", "piper"}:
+        if self.installing.locked() or name not in {"george", "piper", "ryan"}:
             return False
         self.interrupt()
         self.voice_name = name
@@ -207,21 +225,44 @@ class Audio:
         background(self.install)
         return True
 
+    def fallback(self, text):
+        """Kokoro George for a Ryan reply that the online service could not render."""
+        if not (jarvis_kokoro.PACK / "runtime/.ready-0.6.1").exists():
+            return None
+        try:
+            if self.backup is None or self.backup.poll() is not None:
+                self.backup = worker("george")
+            return self.synthesize(self.backup, text)
+        except Exception:
+            if self.backup:
+                self.backup.terminate()
+            self.backup = None
+            return None
+
     def render(self, text):
         with self.talking:
             if not self.synth:
                 return None
             try:
                 for name, phrase in PHRASES.items():
-                    if phrase == text:
-                        return (self.cache / (name + ".wav")).read_bytes()
+                    cached = self.cache / (name + ".wav")
+                    if phrase == text and (cached.exists() or self.voice_name != "ryan"):
+                        return cached.read_bytes()
                 return self.synthesize(self.synth, text)
+            except ValueError:
+                # Ryan reports network errors per reply and keeps running. Speak this one with Kokoro.
+                if self.voice_name == "ryan" and self.synth.poll() is None:
+                    return self.fallback(text)
+                return self.failed("ValueError")
             except Exception as exc:
-                self.synth.terminate()
-                self.synth = None
-                self.post("voice", "Voice unavailable  /  retry")
-                self.post("note", f"Speech stopped ({type(exc).__name__}). Retry the selected voice.")
-                return None
+                return self.failed(type(exc).__name__)
+
+    def failed(self, reason):
+        self.synth.terminate()
+        self.synth = None
+        self.post("voice", "Voice unavailable  /  retry")
+        self.post("note", f"Speech stopped ({reason}). Retry the selected voice.")
+        return None
 
     def say(self, text):
         text = spoken_text(jarvis.redact(jarvis.scrub(text)))
@@ -231,6 +272,41 @@ class Audio:
     def interrupt(self):
         self.epoch += 1
 
+    @staticmethod
+    def chunks(text):
+        """Sentences, merged up to about 160 characters, so the first one plays while the rest render."""
+        parts, current = [], ""
+        for sentence in re.split(r"(?<=[.!?;])\s+", text):
+            if current and len(current) + len(sentence) > 160:
+                parts.append(current)
+                current = sentence
+            else:
+                current = (current + " " + sentence).strip()
+        return [*parts, current] if current else parts
+
+    def prepare(self):
+        """Render queued replies sentence by sentence ahead of playback."""
+        while not self.shutdown.is_set():
+            try:
+                epoch, text = self.outbox.get(timeout=0.25)
+            except Empty:
+                continue
+            if epoch != self.epoch or not self.available.wait(timeout=6):
+                continue
+            parts = self.chunks(text)
+            for i, part in enumerate(parts):
+                if epoch != self.epoch or self.shutdown.is_set():
+                    break
+                data = self.render(part)
+                if data is None:
+                    break
+                while epoch == self.epoch and not self.shutdown.is_set():
+                    try:
+                        self.playq.put((epoch, text, data, i == len(parts) - 1), timeout=0.2)
+                        break
+                    except Full:
+                        continue
+
     def output(self):
         import pythoncom
 
@@ -238,20 +314,17 @@ class Audio:
         try:
             while not self.shutdown.is_set():
                 try:
-                    epoch, text = self.outbox.get(timeout=0.25)
+                    epoch, text, data, last = self.playq.get(timeout=0.25)
                 except Empty:
                     continue
                 if epoch != self.epoch:
                     continue
                 try:
-                    if not self.available.wait(timeout=6) or epoch != self.epoch:
-                        continue
-                    data = self.render(text)
                     # Let a new utterance finish before playing a background task result.
                     while (start := self.hearing) is not None and monotonic() - start < 34 and epoch == self.epoch:
                         if self.shutdown.wait(0.03):
                             return
-                    if data is None or epoch != self.epoch:
+                    if epoch != self.epoch:
                         continue
                     with (
                         wave.open(io.BytesIO(data), "rb") as wav,
@@ -265,6 +338,8 @@ class Audio:
                             stream.write(block)
                         if epoch != self.epoch:
                             stream.abort()
+                    if last and epoch == self.epoch:
+                        self.post("spoke", epoch)
                 except Exception as exc:
                     self.post("note", f"Speaker unavailable ({type(exc).__name__}). Check your audio output.")
                 finally:
@@ -342,6 +417,6 @@ class Audio:
     def close(self):
         self.shutdown.set()
         self.interrupt()
-        for proc in (self.listener, self.synth):
+        for proc in (self.listener, self.synth, self.backup):
             if proc:
                 proc.terminate()

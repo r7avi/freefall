@@ -29,7 +29,13 @@ def listen():
     from faster_whisper import WhisperModel
     from faster_whisper.vad import get_vad_model
 
+    # base answers the quick wake probes during playback; small.en, when cached, hears names and
+    # searches far more accurately for the final transcript.
     model = WhisperModel("base", device="cpu", compute_type="int8", cpu_threads=4, local_files_only=True)
+    try:
+        accurate = WhisperModel("small.en", device="cpu", compute_type="int8", cpu_threads=8, local_files_only=True)
+    except Exception:
+        accurate = model
     session = get_vad_model().session
     jobs = Queue(4)
 
@@ -48,20 +54,21 @@ def listen():
             if not partial and wake_offset:
                 samples = samples[wake_offset:]
             try:
-                segments, _ = model.transcribe(
+                segments, _ = (model if partial else accurate).transcribe(
                     samples,
                     language="en",
                     beam_size=1 if partial else 4,
                     temperature=0.0,
                     condition_on_previous_text=False,
-                    initial_prompt="Jarvis, Chrome, Calculator, Notepad, File Explorer.",
+                    # Vocabulary only. A sentence-shaped prompt can come back as a command on noise.
+                    initial_prompt="Jarvis, Chrome, Google, YouTube, WhatsApp, Notepad, Calculator, File Explorer.",
                     no_speech_threshold=0.6,
                 )
                 text = " ".join(s.text.strip() for s in segments if s.avg_logprob > -1.25).strip()
                 if (
                     partial
                     and not wake_offset
-                    and re.search(r"\b(?:jarv[ei]s|jarviss|jarvice|jar\s+vis)\b", text, re.I)
+                    and re.search(r"\b(?:jarv[ei]s|jarviss|jarvice|jarvas|jarvus|javis|jervis|jar\s+vis)\b", text, re.I)
                 ):
                     wake_offset = max(0, length - 22_400)
                 send(text=text, start=start, partial=partial, overlap=overlap)

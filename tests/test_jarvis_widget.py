@@ -15,8 +15,11 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows local v
 @pytest.fixture
 def tasks(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import jarvis_desktop
     import jarvis_tasks
 
+    # The Start menu list comes from PowerShell on a real PC. Tests use a fixed one.
+    monkeypatch.setattr(jarvis_desktop, "_start_apps", {"whatsapp": "WhatsApp!App", "spotify": "Spotify!App"})
     return jarvis_tasks
 
 
@@ -355,6 +358,7 @@ def test_george_voice_does_not_fall_back(tasks, monkeypatch, tmp_path):
     worker = Mock(return_value=proc)
     monkeypatch.setattr(v, "worker", worker)
     audio = v.Audio(lambda *a: events.append(a))
+    audio.voice_name = "george"
     monkeypatch.setattr(audio, "synthesize", lambda _, txt: ("george " + txt).encode())
     audio.install()
     worker.assert_called_once_with("george")
@@ -394,3 +398,198 @@ def test_orb_access_when_tray_fails(tasks, monkeypatch, tmp_path, interpreter):
         assert app.tray.present and app.tray_retry is None
     finally:
         app.close()
+
+
+@pytest.mark.parametrize(
+    "text, url",
+    [
+        ("search for cristiano ronaldo", "https://www.google.com/search?q=cristiano+ronaldo"),
+        ("Google messi goals.", "https://www.google.com/search?q=messi+goals"),
+        ("play believer on YouTube", "https://www.youtube.com/results?search_query=believer"),
+        ("search youtube for lofi music", "https://www.youtube.com/results?search_query=lofi+music"),
+    ],
+)
+def test_spoken_searches_open_the_browser_directly(tasks, monkeypatch, text, url):
+    calls = []
+    monkeypatch.setattr(tasks, "launch", lambda name, **kw: calls.append((name, kw)))
+    monkeypatch.setattr(tasks.jarvis, "desktop", lambda *a, **kw: pytest.fail("no screen task for a search"))
+    jobs = tasks.Jobs(lambda *a: None)
+    assert tasks.route(text)[0] == "search"
+    assert jobs.desktop_request(*tasks.route(text), 0).endswith(("Chrome.", "YouTube."))
+    assert calls == [("Chrome", {"url": url})]
+
+
+def test_local_searches_and_questions_stay_off_the_browser(tasks):
+    assert tasks.route("search my files for invoice")[0] == "chat"
+    assert tasks.route("What's the capital of France?")[0] == "chat"
+    assert tasks.route("Open Spotify") == ("app", "Open Spotify")
+
+
+@pytest.mark.parametrize(
+    "text, parsed",
+    [
+        ("send a message to Rahul saying I will be late", ("send", "Rahul", "I will be late")),
+        ("Send hi to Mom on WhatsApp.", ("send", "Mom", "hi")),
+        ("message Rahul that the meeting moved", ("send", "Rahul", "the meeting moved")),
+        ("open whatsapp and send text to someone", ("send", None, None)),
+        ("open WhatsApp", ("other", None, None)),
+        ("open whatsapp web", None),
+        ("send the report", None),
+    ],
+)
+def test_whatsapp_requests(tasks, text, parsed):
+    import jarvis_desktop as d
+
+    assert d.whatsapp_request(text) == parsed
+
+
+def test_spoken_yes_and_no(tasks):
+    assert tasks.answer("Yes, sir.") is True
+    assert tasks.answer("Jarvis, no") is False
+    # Fragments of the spoken question must never count as an answer.
+    assert tasks.answer("yes or no") is None
+    assert tasks.answer("say yes") is None
+
+
+def gated(tasks, monkeypatch, task):
+    from types import SimpleNamespace
+    import freefall.safety.gate as gate
+
+    events = Queue()
+    monkeypatch.setattr(gate, "describe_command", lambda cmd: cmd)
+    jobs = tasks.Jobs(lambda *args: events.put(args), SimpleNamespace(enabled=True))
+    jobs.screen_generation, jobs.screen_text = 0, task
+
+    def decide(step, reason, risk=1.0, force=False, reply=None):
+        verdict = SimpleNamespace(reason=reason, risk=risk, force=force)
+        result = []
+
+        def answer():
+            while True:
+                kind, data = events.get(timeout=2)
+                if kind == "ask":
+                    result.append(data[2])
+                    data[-2].append(reply)
+                    data[-1].set()
+                    return
+
+        if reply is not None:
+            threading.Thread(target=answer, daemon=True).start()
+        ok = asyncio.run(jobs.confirm_action(step, verdict))
+        return ok, result
+
+    return jobs, decide
+
+
+def test_hands_free_skips_ordinary_steps_only(tasks, monkeypatch):
+    jobs, decide = gated(tasks, monkeypatch, "scroll down")
+    assert decide("click 819 662 left", "risk 1.00 >= 0.6") == (True, [])
+    assert decide('type "lofi music"', "the focused element is unknown") == (True, [])
+    # Sends, deletes and closes still reach the user, and a gate-forced ask always does.
+    ok, asked = decide("press return", "the focused element is a message box, where Return may send", reply=False)
+    assert not ok and asked
+    assert decide("click Delete", "risk 0.90 >= 0.6", reply=True)[0]
+    assert decide("type 1234", "always asks: credentials", force=True, reply=False) == (
+        False,
+        ["type 1234\n\nalways asks: credentials"],
+    )
+    jobs.hands_free = False
+    assert decide("click 819 662 left", "risk 1.00 >= 0.6", reply=True)[1]
+
+
+def test_send_task_asks_for_every_click_unless_approved(tasks, monkeypatch):
+    jobs, decide = gated(tasks, monkeypatch, "In Gmail, send an email to Bob")
+    assert decide("click 10 20 left", "risk 1.00 >= 0.6", reply=False) == (
+        False,
+        ["click 10 20 left\n\nrisk 1.00 >= 0.6"],
+    )
+    jobs.approved, jobs.approved_text = frozenset({"send"}), "please close the door"
+    jobs.screen_text = 'type this message exactly and press Enter to send it: "please close the door"'
+    assert decide('type "please close the door"', "the focused element is a field, where Return may send") == (True, [])
+    assert decide("press alt+f4", "quit shortcut", reply=False)[0] is False
+
+
+def test_whatsapp_send_asks_once_then_runs_live(tasks, monkeypatch):
+    from types import SimpleNamespace
+    import jarvis_desktop as d
+
+    events = Queue()
+    runs = []
+    monkeypatch.setattr(d, "open_whatsapp", lambda: None)
+    monkeypatch.setattr(tasks, "sleep", lambda _: None)
+
+    def desktop(task, live, *, controls):
+        runs.append((task, live, controls.approved))
+        return "Sent."
+
+    monkeypatch.setattr(tasks.jarvis, "desktop", desktop)
+    jobs = tasks.Jobs(lambda *args: events.put(args), SimpleNamespace(enabled=True))
+    jobs.submit("open whatsapp and send text to someone")
+    replies = []
+
+    def next_reply():
+        while True:
+            kind, data = events.get(timeout=2)
+            if kind == "ask":
+                replies.append(data[3])
+                data[-2].append(True)
+                data[-1].set()
+            elif kind == "finished":
+                return data[2]
+
+    assert next_reply() == "Who should I send it to?"
+    jobs.submit("Rahul")
+    assert next_reply() == "What should I say to Rahul?"
+    jobs.submit("See you at six.")
+    assert next_reply() == "Sent."
+    assert replies == ["Send See you at six to Rahul on WhatsApp?"]
+    task, live, approved = runs[0]
+    assert live and approved == {"send"} and "Rahul" in task and '"See you at six"' in task
+
+
+def test_declined_whatsapp_send_never_starts(tasks, monkeypatch):
+    from types import SimpleNamespace
+    import jarvis_desktop as d
+
+    events = Queue()
+    monkeypatch.setattr(d, "open_whatsapp", lambda: None)
+    monkeypatch.setattr(tasks.jarvis, "desktop", lambda *a, **kw: pytest.fail("declined send must not run"))
+    jobs = tasks.Jobs(lambda *args: events.put(args), SimpleNamespace(enabled=True))
+    jobs.submit("send a message to Rahul saying hello")
+    while True:
+        kind, data = events.get(timeout=2)
+        if kind == "ask":
+            data[-2].append(False)
+            data[-1].set()
+        elif kind == "finished":
+            assert data[2] == "Cancelled."
+            break
+
+
+def test_chat_hands_computer_tasks_to_the_desktop(tasks, monkeypatch):
+    events = Queue()
+    runs = []
+
+    async def chat(text, history):
+        return "ACTION: Scroll down to the comments"
+
+    monkeypatch.setattr(tasks.jarvis, "chat", chat)
+    monkeypatch.setattr(tasks.jarvis, "desktop", lambda task, live, *, controls: runs.append((task, live)) or "Done.")
+    jobs = tasks.Jobs(lambda *args: events.put(args))
+    jobs.submit("could you get me to the comments section")
+    finished = []
+    while len(finished) < 2:
+        kind, data = events.get(timeout=2)
+        if kind == "finished":
+            finished.append(data[2])
+    assert finished == ["Right away, sir.", "Done."]
+    assert runs == [("Scroll down to the comments", True)]
+
+
+def test_reply_is_split_for_faster_speech(tasks):
+    import jarvis_voice as v
+
+    text = "First sentence here. " * 12
+    parts = v.Audio.chunks(text.strip())
+    assert len(parts) > 1 and all(len(p) <= 170 for p in parts)
+    assert " ".join(parts) == text.strip()

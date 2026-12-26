@@ -6,25 +6,77 @@ import threading
 from difflib import SequenceMatcher
 from datetime import datetime
 from queue import Queue
-from time import monotonic
+from time import monotonic, sleep
 
 import httpx
 
 import jarvis
-from jarvis_desktop import app_request, google_search, launch
+import jarvis_desktop
+from jarvis_desktop import SITES, app_request, browser_url, google_search, launch, whatsapp_request
 from jarvis_voice import PHRASES, background
 
+NAME = r"(?:jarv[ei]s|jarviss|jarvice|jarvas|jarvus|javis|jervis|jar\s+vis|j[. ]a[. ]r[. ]v[. ]i[. ]s)"
 WAKE = re.compile(
-    r"^\s*(?:(?:hey|hi|hello|okay|ok|yo|good morning|good evening)[\s,!.:-]+)?"
-    r"(?:jarv[ei]s|jarviss|jarvice|jar\s+vis|j[. ]a[. ]r[. ]v[. ]i[. ]s)\b[\s,.!?:\u2013\u2014-]*",
+    r"^\s*(?:(?:hey|hi|hello|okay|ok|yo|good morning|good evening)[\s,!.:-]+)?" + NAME + r"\b[\s,.!?:\u2013\u2014-]*",
     re.I,
+)
+# Hands-free mode answers the gate's ordinary questions (a click scored as risky, unknown focus).
+# These categories still reach the user, as the safety rules require. A WhatsApp send that the
+# user approved up front, with its recipient and text, covers the "send" category of that task only.
+PROTECTED = {
+    "send": r"send|sends|sending|sent|submit|post|publish|reply|forward|e-?mail",
+    "delete": r"delete|deletes|deleting|deleted|remove|removes|erase|trash|recycle bin|wipe|uninstall|format",
+    "payment": r"pay|pays|paying|payment|purchase|buy|checkout|check out|subscribe|transfer|place order",
+    "credentials": r"password|passcode|credentials?|sign(?:ing)? (?:in|up)|log ?in|login|pin|otp|signature|sign",
+    "close": r"quit|close|closes|closing|exit|shut ?down|restart|alt\+f4",
+}
+PROTECTED = {name: re.compile(r"\b(?:" + words + r")\b", re.I) for name, words in PROTECTED.items()}
+YES = re.compile(
+    r"(?:yes|yeah|yep|yup|sure|go ahead|do it|send it|send|confirm|confirmed|approve|approved|proceed|okay|ok)"
+    r"(?: (?:sir|please|send it|go ahead|do it|jarvis))*"
+)
+NO = re.compile(
+    r"(?:no|nope|don'?t|do not|cancel|stop|deny|denied|don'?t send it|never ?mind)(?: (?:sir|thanks|jarvis))*"
 )
 
 
+def categories(text):
+    return {name for name, pattern in PROTECTED.items() if pattern.search(text or "")}
+
+
+def protected(step, verdict, task, approved=frozenset()):
+    """True when a gated step still needs the user in hands-free mode: the gate forces it
+    (credentials, payments, a repeated send), or the step, the gate's reason or the task names
+    a send, delete, payment, credential or close that the user has not approved for this task."""
+    if getattr(verdict, "force", False):
+        return True
+    return bool((categories(step + " " + (verdict.reason or "")) | categories(task)) - set(approved))
+
+
+def spoken_question(step, reason):
+    words = " ".join(step.split())
+    if "send" in categories(words + " " + (reason or "")):
+        return f"Shall I go ahead and send it? {words}."
+    return f"May I {words}?"
+
+
+def answer(text):
+    """True for a spoken yes, False for a no, None for anything else."""
+    text = re.sub(r"[^\w' ]", " ", WAKE.sub("", text.strip(), count=1)).lower()
+    text = " ".join(text.split())
+    if YES.fullmatch(text):
+        return True
+    if NO.fullmatch(text):
+        return False
+    return None
+
+
 def route(text):
+    if whatsapp_request(text):
+        return "whatsapp", text
     if app_request(text):
         return "app", text
-    if google_search(text):
+    if browser_url(text):
         return "search", text
     for prefix, lane in (
         ("/screen", "preview"),
@@ -53,7 +105,9 @@ def route(text):
     if re.match(
         r"^(?:open|launch|start up|switch to|(?:double |right )?click|scroll|select|press|type|focus|go to|"
         r"navigate to|search google|search (?:on |in )?(?:chrome|the browser)|close|move the mouse|drag|resize|"
-        r"minimi[sz]e|maximi[sz]e|fill in|paste|copy)\b",
+        r"minimi[sz]e|maximi[sz]e|fill in|paste|copy|send|reply|pause|resume|mute|unmute|skip|"
+        r"turn (?:on|off|up|down)|volume|new tab|go back|refresh|reload|delete|rename|save|download|"
+        r"create (?:a |an )?(?:new )?(?:file|folder|tab|window|document)|sign out|log out)\b",
         cleaned,
         re.I,
     ):
@@ -91,11 +145,36 @@ class Jobs:
         self.queues = {"chat": Queue(), "desktop": Queue()}
         self.pending = {}
         self.counter = 0
+        # Hands-free: ordinary desktop steps run without approval. Protected steps still ask.
+        self.hands_free = True
+        # Categories and text the user approved for the running desktop task (a WhatsApp send).
+        self.approved, self.approved_text = frozenset(), ""
+        # A WhatsApp message waiting for its recipient or text: [name, message, deadline].
+        self.awaiting = None
         for name in self.queues:
             background(self.run, name)
 
-    def submit(self, text):
-        mode, task = route(text)
+    def submit(self, text, mode=None):
+        if mode is None and self.awaiting and monotonic() < self.awaiting[2]:
+            name, message, _ = self.awaiting
+            self.awaiting = None
+            if not re.fullmatch(r"(?:never ?mind|cancel|forget it|nothing|no)[.!]*", text.strip(), re.I):
+                if name is None:
+                    text = (
+                        f"send a message to {text.strip(' .')} saying {message}"
+                        if message
+                        else f"message {text.strip(' .')}"
+                    )
+                else:
+                    text = f"send a message to {name} saying {text.strip()}"
+                mode = "whatsapp"
+            else:
+                self.post("reply", PHRASES["cancelled"])
+                return
+        if mode is None:
+            mode, task = route(text)
+        else:
+            task = text
         if not task:
             self.post("reply", "What should I do on your screen?")
             return
@@ -104,11 +183,12 @@ class Jobs:
         self.pending[self.counter] = mode
         self.queues["chat" if mode == "chat" else "desktop"].put(item)
 
-    def confirm(self, title, prompt):
+    def confirm(self, title, prompt, spoken=None):
+        """Wait up to 60 s for Yes, spoken or clicked. No answer means no."""
         done = threading.Event()
         result = []
         generation = self.generation
-        self.post("ask", (generation, title, prompt, result, done))
+        self.post("ask", (generation, title, prompt, spoken or "Shall I go ahead?", result, done))
         until = monotonic() + 60
         while not done.wait(0.1):
             if self.generation != generation or monotonic() > until:
@@ -119,6 +199,8 @@ class Jobs:
     def ask_live(self, prompt):
         if self.generation != self.screen_generation:
             return ""
+        if self.hands_free:
+            return "live"
         return (
             "live"
             if self.confirm(
@@ -134,8 +216,16 @@ class Jobs:
 
         if self.generation != self.screen_generation:
             return False
+        step = describe_command(cmd)
+        # The approved message text cannot make a step ask or skip asking by its words.
+        scope, plain = self.screen_text or "", step
+        if self.approved_text:
+            scope, plain = scope.replace(self.approved_text, " "), plain.replace(self.approved_text, " ")
+        if self.hands_free and not protected(plain, verdict, scope, self.approved):
+            self.post("note", "Auto-approved: " + step)
+            return True
         return await asyncio.to_thread(
-            self.confirm, "Allow this action?", describe_command(cmd) + "\n\n" + verdict.reason
+            self.confirm, "Allow this action?", step + "\n\n" + verdict.reason, spoken_question(step, verdict.reason)
         )
 
     def on_stop_ready(self, stop):
@@ -162,27 +252,89 @@ class Jobs:
         finally:
             self.preview_task = None
 
+    def whatsapp(self, text, generation):
+        kind, name, message = whatsapp_request(text) or ("other", None, None)
+        if kind == "send" and (name is None or message is None):
+            self.awaiting = [name, message, monotonic() + 90]
+            return "Who should I send it to?" if name is None else f"What should I say to {name}?"
+        try:
+            jarvis_desktop.open_whatsapp()
+        except OSError:
+            return "I couldn't open WhatsApp. Check that it is installed."
+        if kind == "other" and re.fullmatch(
+            r"(?:please )?(?:open|launch|start|go to) (?:the )?whats ?app(?: app)?[.!?]*", text.strip(), re.I
+        ):
+            return "Opening WhatsApp."
+        if kind == "send":
+            if not self.confirm(
+                "Send this WhatsApp message?",
+                f"To: {name}\n\n{message}",
+                f"Send {message} to {name} on WhatsApp?",
+            ):
+                return PHRASES["cancelled"]
+            self.approved, self.approved_text = frozenset({"send"}), message
+        # Give the app a moment to come to the front before the first screenshot.
+        for _ in range(25):
+            if generation != self.generation:
+                return PHRASES["cancelled"]
+            sleep(0.1)
+        if kind == "send":
+            return (
+                "live",
+                f'WhatsApp Desktop is open. Click the "Search or start a new chat" box at the top of the chat list, '
+                f'type "{name}", then click the chat whose name best matches "{name}". Click the message box at the '
+                f'bottom ("Type a message"), type this message exactly and press Enter to send it: "{message}". '
+                f"Check it appears in the chat, then stop. If no chat matches {name}, stop and say so.",
+            )
+        return "live", "WhatsApp Desktop is open. " + text
+
     def desktop_request(self, mode, text, generation):
         self.screen_generation, self.screen_text = generation, text
+        self.approved, self.approved_text = frozenset(), ""
+        if mode == "whatsapp":
+            result = self.whatsapp(text, generation)
+            if isinstance(result, str):
+                return result
+            mode, text = result
+            self.screen_text = text
+        if mode == "search" and not app_request(text):
+            url = browser_url(text)
+            site = "YouTube" if "youtube.com" in url else "Google"
+            try:
+                launch("Chrome", url=url)
+            except OSError:
+                return "I couldn't start Chrome. Check its Windows installation."
+            return f"Searching {site} in Chrome." if site == "Google" else "Here it is on YouTube."
         if mode in {"app", "search"}:
             name, rest = app_request(text) if mode == "app" else ("Chrome", text)
-            query = None
-            if name in {"Chrome", "Edge"}:
+            query = url = None
+            if name.startswith("site:"):
+                url, name = SITES[name[5:]], "Chrome"
+                if rest and (found := browser_url(rest)):
+                    url, rest = found, ""
+            if name in {"Chrome", "Edge"} and not url:
                 query = google_search(rest)
-                if rest.lower().startswith("search for "):
-                    query = rest[11:].strip().rstrip(".")
                 if query and re.search(r"\b(?:and then|then|and (?:click|select|open|scroll|read))\b", query, re.I):
                     query = None
+                elif rest and (found := browser_url(rest)) and "youtube.com" in found:
+                    url, rest = found, ""
+            label = name[4:].title() if name.startswith("app:") else name
             try:
-                if query:
+                if name.startswith("app:"):
+                    jarvis_desktop.launch_app(jarvis_desktop.start_apps()[name[4:]])
+                elif query:
                     launch(name, query=query)
                     return f"Searching Google in {name}."
-                launch(name)
-            except OSError:
-                return f"I couldn't start {name}. Check its Windows installation."
+                elif url:
+                    launch(name, url=url)
+                else:
+                    launch(name)
+            except (OSError, KeyError):
+                return f"I couldn't start {label}. Check its Windows installation."
             if not rest:
-                return f"Opening {name}."
-            text = f"In {name}, {rest}"
+                return f"Opening {label}."
+            sleep(1.5)
+            text = f"In {label}, {rest}"
             mode = "live"
             self.screen_text = text
         if self.screen is not None:
@@ -205,6 +357,14 @@ class Jobs:
             try:
                 if mode == "chat":
                     result = asyncio.run(self.answer(generation, text))
+                    # The model hands computer tasks back instead of telling the user to type commands.
+                    action = re.match(r"\s*ACTION:\s*(.+)", result or "", re.S)
+                    if action and generation == self.generation:
+                        instruction = " ".join(action[1].split())[:400]
+                        self.post("note", "Doing: " + instruction)
+                        handoff = route(instruction)[0]
+                        self.submit(instruction, None if handoff != "chat" else "live")
+                        result = "Right away, sir."
                 else:
                     result = self.desktop_request(mode, text, generation)
             except asyncio.CancelledError:
@@ -230,6 +390,7 @@ class Jobs:
 
     def stop(self):
         self.generation += 1
+        self.awaiting = None
         self.pending.clear()
         if self.stop_screen:
             self.stop_screen("Cancelled from the widget")
@@ -241,7 +402,7 @@ class Jobs:
                     pass
 
 
-INTERRUPT = re.compile(r"\b(?:jarv[ei]s|jarviss|jarvice|jar\s+vis)\b", re.I)
+INTERRUPT = re.compile(r"\b" + NAME + r"\b", re.I)
 
 
 def words(text):

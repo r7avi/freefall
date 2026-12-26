@@ -50,15 +50,26 @@ def decode_audio(data):
     return output.getvalue()
 
 
-async def british_voice(text):
+async def british_voice(text, rate="-5%", pitch="-6Hz"):
     import edge_tts
 
-    voice = edge_tts.Communicate(
-        text, "en-GB-RyanNeural", rate="-5%", pitch="-6Hz", connect_timeout=4, receive_timeout=8
-    )
+    voice = edge_tts.Communicate(text, "en-GB-RyanNeural", rate=rate, pitch=pitch, connect_timeout=4, receive_timeout=8)
     async with asyncio.timeout(15):
         data = b"".join([e["data"] async for e in voice.stream() if e["type"] == "audio"])
     return decode_audio(data)
+
+
+def ryan():
+    """Widget voice worker: one JSON string per line in, {"audio": base64 WAV} out.
+    Reply text goes to Microsoft's online speech service. The widget falls back to Kokoro on errors."""
+    with asyncio.Runner() as runner:
+        for line in sys.stdin:
+            try:
+                audio = runner.run(british_voice(json.loads(line), rate="-3%", pitch="-4Hz"))
+                reply = {"audio": base64.b64encode(audio).decode("ascii")}
+            except Exception as exc:
+                reply = {"error": type(exc).__name__}
+            print(json.dumps(reply), flush=True)
 
 
 def serve():
@@ -76,4 +87,4 @@ def serve():
 
 
 if __name__ == "__main__":
-    serve()
+    ryan() if sys.argv[1:] == ["ryan"] else serve()

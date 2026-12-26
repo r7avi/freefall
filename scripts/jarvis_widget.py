@@ -19,7 +19,7 @@ import jarvis
 from freefall._win32 import ensure_dpi_aware
 from jarvis_desktop import Screen
 from jarvis_art import KEY, badge, frame
-from jarvis_tasks import Jobs, Wake, local_answer, WAKE, playback_echo, interrupt_text
+from jarvis_tasks import Jobs, Wake, answer as yes_no, local_answer, WAKE, playback_echo, interrupt_text
 from jarvis_tray import Tray, reveal_running
 from jarvis_voice import Audio, PHRASES, background
 
@@ -72,7 +72,7 @@ class Companion:
         self.mic = "starting"
         self.tick = 0
         self.pressed = None
-        self.confirming = False
+        self.confirming = None
         self.dialogs = deque()
         self.stopping = False
         self.muted = False
@@ -90,8 +90,12 @@ class Companion:
             self.watch_on = bool(settings.get("watch", True))
             if isinstance(settings.get("device"), int):
                 self.audio.device = settings["device"]
-            if settings.get("voice") == "piper":
+            # Version 2 settings made Ryan the default voice. Earlier files only stored the old default.
+            if settings.get("voice_version") == 2 and settings.get("voice") in {"piper", "george", "ryan"}:
+                self.audio.voice_name = settings["voice"]
+            elif settings.get("voice") == "piper":
                 self.audio.voice_name = "piper"
+            self.jobs.hands_free = not settings.get("ask_steps", False)
         except (OSError, ValueError, KeyError, TypeError):
             pass
         if self.muted:
@@ -200,6 +204,8 @@ class Companion:
         settings.add_checkbutton(
             label="Allow on-demand screen access", variable=self.screen_var, command=self.toggle_screen
         )
+        self.ask_var = tk.BooleanVar(value=not self.jobs.hands_free)
+        settings.add_checkbutton(label="Ask before every desktop step", variable=self.ask_var, command=self.toggle_ask)
         mic = tk.Menu(settings, tearoff=False)
         settings.add_cascade(label="Microphone", menu=mic)
         self.device_var = tk.IntVar(value=-1 if self.audio.device is None else self.audio.device)
@@ -212,7 +218,11 @@ class Companion:
         self.voice_var = tk.StringVar(value=self.audio.voice_name)
         settings.add_separator()
         settings.add_command(label=self.voicestatus, state="disabled")
-        for name, label in (("george", "Kokoro George"), ("piper", "Piper English UK")):
+        for name, label in (
+            ("ryan", "Ryan  (Microsoft neural, online)"),
+            ("george", "Kokoro George  (offline)"),
+            ("piper", "Piper English UK  (offline)"),
+        ):
             settings.add_radiobutton(
                 label=label, variable=self.voice_var, value=name, command=lambda n=name: self.choose_voice(n)
             )
@@ -248,6 +258,10 @@ class Companion:
             self.stop()
         self.save()
 
+    def toggle_ask(self):
+        self.jobs.hands_free = not self.jobs.hands_free
+        self.save()
+
     def choose_voice(self, name):
         if self.audio.choose(name):
             self.save()
@@ -277,6 +291,8 @@ class Companion:
                         watch=self.watch_on,
                         voice=self.audio.voice_name,
                         device=self.audio.device,
+                        ask_steps=not self.jobs.hands_free,
+                        voice_version=2,
                     )
                 )
             )
@@ -344,7 +360,9 @@ class Companion:
         self.audio.interrupt()
         self.line("You", text)
         cmd = text.lower().strip(" !?.,")
-        if cmd in {"stop", "cancel", "stop all", "cancel everything", "stop everything"}:
+        if self.confirming is not None and (said := yes_no(text)) is not None:
+            self.resolve(said)
+        elif cmd in {"stop", "cancel", "stop all", "cancel everything", "stop everything"}:
             self.stop()
         elif cmd in {"go to sleep", "stand by", "standby", "stop listening", "return to ready"}:
             self.ready()
@@ -444,24 +462,62 @@ class Companion:
                 self.reply(text)
         elif kind == "reply":
             self.reply(data)
+        elif kind == "spoke":
+            # Keep listening for a follow-up after every reply, counted from the end of the speech.
+            if not self.muted:
+                self.wake.arm(monotonic())
 
     def ask(self):
-        gen, title, prompt, result, done = self.dialogs.popleft()
+        """Show a non-blocking approval card and ask aloud. Yes or no can be spoken or clicked."""
+        gen, title, prompt, spoken, result, done = self.dialogs.popleft()
         if done.is_set() or gen != self.jobs.generation:
             done.set()
             return
-        self.confirming = True
-        try:
-            yes = messagebox.askyesno(title, jarvis.redact(prompt), parent=self.root, default="no", icon="warning")
-            result.append(yes)
-        finally:
-            self.confirming = False
+        card = tk.Toplevel(self.root)
+        card.title(title)
+        card.configure(bg=BG, padx=18, pady=14)
+        card.attributes("-topmost", True)
+        card.resizable(False, False)
+        tk.Label(card, text=title, bg=BG, fg=ACCENT, font=("Segoe UI Semibold", 11)).pack(anchor="w")
+        tk.Label(
+            card, text=jarvis.redact(prompt), bg=BG, fg=INK, font=("Segoe UI", 10), justify="left", wraplength=380
+        ).pack(anchor="w", pady=(6, 4))
+        tk.Label(card, text="Say yes or no, or click.", bg=BG, fg="#a0b7c9", font=("Segoe UI", 9)).pack(anchor="w")
+        row = tk.Frame(card, bg=BG)
+        row.pack(fill="x", pady=(12, 0))
+        button(row, "No", lambda: self.resolve(False)).pack(side="right")
+        button(row, "Yes", lambda: self.resolve(True)).pack(side="right", padx=(0, 8))
+        card.protocol("WM_DELETE_WINDOW", lambda: self.resolve(False))
+        card.bind("<Escape>", lambda _: self.resolve(False))
+        card.update_idletasks()
+        l, t, r, b = work_area(self.x, self.y)
+        card.geometry(
+            coords(max(l, min(self.x - card.winfo_width() - 12, r - card.winfo_width())), max(t, self.y - 40))
+        )
+        self.confirming = (result, done, card)
+        self.line("Jarvis", spoken)
+        self.audio.interrupt()
+        self.audio.say(spoken)
+        self.wake.arm(monotonic())
+
+    def resolve(self, yes):
+        if self.confirming is None:
+            return
+        result, done, card = self.confirming
+        self.confirming = None
+        if not done.is_set():
+            result.append(bool(yes))
             done.set()
+            self.line("Info", "Approved." if yes else "Declined.")
+        try:
+            card.destroy()
+        except tk.TclError:
+            pass
 
     def state(self):
         count = len(self.jobs.pending)
-        if self.confirming:
-            return "alert", "APPROVE?"
+        if self.confirming is not None:
+            return "alert", "SAY YES / NO"
         if self.muted:
             return "paused", "MIC OFF"
         if self.mic != "ready":
@@ -496,7 +552,10 @@ class Companion:
             self.old_badge = label
             self.pill = ImageTk.PhotoImage(badge(label, state), master=self.root)
             self.canvas.itemconfig(self.label, image=self.pill)
-        if self.dialogs and not self.confirming:
+        if self.confirming is not None and self.confirming[1].is_set():
+            # The task timed out or was stopped: no answer means no.
+            self.resolve(False)
+        if self.dialogs and self.confirming is None:
             self.ask()
 
     def close(self):
