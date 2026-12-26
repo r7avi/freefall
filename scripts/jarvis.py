@@ -32,10 +32,21 @@ SYSTEM = (
     "with quiet confidence and occasional understated dry wit. Address Ravi as sir sparingly. "
     "Lead with the answer. Prefer one or two short, natural sentences unless asked for detail. "
     "Avoid markdown when speaking. You run on Ravi's Windows PC and a separate desktop agent can open apps, "
-    "browse, search, type, click and send messages for you. When Ravi asks you to do something on the computer "
-    "(open, search, play, send, message, type, click, close, download and the like), reply with exactly one line: "
+    "browse, search, type, click and send messages for you. It looks at the screen while it works, so it can "
+    "act on whatever is open: this page, that button, the video, the email in front. Ravi speaks without "
+    "typing, so requests can be loose or misheard; work out what he most likely wants. When Ravi asks you to "
+    "do something on the computer (open, search, play, pause, scroll, click, type, reply, send, message, close, "
+    "download, change a setting and the like), reply with exactly one line: "
     "ACTION: <a clear, complete instruction for the desktop agent, in English>. Write nothing else in that case. "
+    "The instruction must stand alone, name the app or site, keep using the windows and tabs already open, "
+    "and add nothing Ravi did not ask for. "
     "Otherwise answer normally, never claim to have performed actions and never ask Ravi to type commands."
+)
+# Added to every live desktop task. One line: a line break would make Freefall read a task list.
+# No protected words (send, delete, close, ...) so it never changes what the safety gate asks about.
+GUIDE = (
+    " (Work in the windows and tabs that are already open; open a new tab or window only if this request "
+    "asks for one. Do each step once and write done as soon as the request is complete.)"
 )
 
 
@@ -202,8 +213,40 @@ async def chat(text, history, on_delta=None):
         await aclose_all()
 
 
+def close_stale_tasks(path=None):
+    """Mark every unfinished Freefall task in Jarvis's task store done.
+
+    Each Jarvis request stands alone, but Freefall keeps cancelled, failed and stopped requests
+    as queued tasks and lists them in every later prompt ("#4 [queued] open WhatsApp ..."). The
+    planner then mixed old requests into new ones. Returns how many were closed."""
+    from freefall.tasks import TaskStore
+
+    if path is None:
+        # Set by configure(). Without it this is not Jarvis's own store, so it is left alone.
+        if not os.environ.get("FREEFALL_DATA_DIR"):
+            return 0
+        path = Path(os.environ["FREEFALL_DATA_DIR"]) / "tasks.sqlite"
+    path = Path(path)
+    if not path.exists():
+        return 0
+    store = TaskStore(path)
+    try:
+        stale = [task for task in store.list() if task.status != "done"]
+        for task in stale:
+            store.done(task.id, reason="closed by Jarvis: each request stands alone")
+        return len(stale)
+    finally:
+        store.close()
+
+
 def desktop(task, live, *, controls=None):
     results = []
+    try:
+        close_stale_tasks()
+    except Exception:
+        pass  # a locked or damaged store must not block the request; Freefall reports its own errors
+    if live:
+        task = " ".join(task.split()) + GUIDE
     args = cli.build_parser().parse_args(
         ["run", "--provider", MODEL, "--decider", "local", "--live" if live else "--dry-run", "--text=" + task]
     )

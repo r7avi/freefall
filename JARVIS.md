@@ -6,7 +6,7 @@ Double-click **Jarvis** in the Freefall folder. This shortcut uses pythonw and o
 
 - **Drag the orb** to move it. Click its centre to interrupt speech and listen.
 - **Click the tray icon**, right-click the orb or click its status label for the menu. Look under the Windows tray overflow arrow if the icon is hidden.
-- **Settings** lets you choose a microphone, test or change the voice and turn on-demand screen access off or on. These settings and the orb position are saved on this PC.
+- **Settings** lets you choose a microphone, test or change the voice, turn on-demand screen access off or on, and turn **Listen without the wake word** off or on. These settings and the orb position are saved on this PC.
 - **Open conversation** shows a separate text window with recent requests, replies and diagnostic messages. Close it to keep just the orb.
 - **Return to ready** ends follow-up listening. **Mute microphone** closes the input stream. **Stop all tasks** cancels queued work and requests cancellation of active tasks.
 - **Tasks** lists each queued or running task by number. Choose one to cancel only that task.
@@ -15,7 +15,9 @@ Double-click **Jarvis** in the Freefall folder. This shortcut uses pythonw and o
 
 ## Voice commands
 
-At **JARVIS / READY**, say **Jarvis**, **Hey Jarvis** or **Hello Jarvis**. Give the command in the same sentence or wait for "Yes, sir?" **LISTENING** accepts follow-ups without another wake word for two minutes after your last accepted request. Jarvis's own replies, echoes and noise do not extend the two minutes. Say **Jarvis** over a reply to interrupt it, then continue with your request. The interrupted reply is dropped. Results from other tasks wait until you finish speaking, then play. If the speakers are loud, a headset or the noise-cancelling microphone can help.
+Jarvis listens all the time by default (**JARVIS / LISTENING**). Just say what you want, with or without "Jarvis" first. Saying only **Jarvis** gets "Yes, boss?". Filler and noise on their own, such as "um", "okay", "yeah" or "thank you", are ignored unless you say "Jarvis" first. Anything else you or someone nearby says can be taken as a request, so use **Mute microphone** for privacy or turn off **Settings > Listen without the wake word**. Say **Jarvis, go to sleep** to need the wake word again until the next "Jarvis".
+
+With **Listen without the wake word** off, Jarvis waits at **JARVIS / READY**: say **Jarvis**, **Hey Jarvis** or **Hello Jarvis**, and give the command in the same sentence or wait for "Yes, boss?". **LISTENING** accepts follow-ups without another wake word for two minutes after your last accepted request. Jarvis's own replies, echoes and noise do not extend the two minutes. Say **Jarvis** over a reply to interrupt it, then continue with your request. The interrupted reply is dropped. Results from other tasks wait until you finish speaking, then play. If the speakers are loud, a headset or the noise-cancelling microphone can help.
 
 Chat replies are spoken sentence by sentence while DeepSeek is still writing. Links, code blocks and the model's internal ACTION lines are never read aloud. The full reply appears once in the conversation window.
 
@@ -23,11 +25,11 @@ During that two-minute window, nearby speech can also be interpreted as a comman
 
 | Say | What happens |
 | --- | --- |
-| "Jarvis, open Chrome." | Launches Chrome locally. Notepad, Calculator, Edge and File Explorer also launch locally. |
+| "Jarvis, open Chrome." | Brings the open Chrome window to the front, or launches Chrome when none is open. Edge works the same way. Notepad, Calculator and File Explorer launch locally. |
 | "What time is it?" | Answers locally. |
 | "Explain a Kubernetes pod." | Sends chat text to DeepSeek. |
 | "What's on my screen?" | Sends one fresh screenshot and the question to DeepSeek. |
-| "Open Chrome and search for Kubernetes." | Opens a Google search URL in Chrome. Google receives the query. |
+| "Open Chrome and search for Kubernetes." | Opens a Google search in Chrome. When Chrome is already open, the search opens in one new tab of that window, not a new window. Google receives the query. |
 | "Control my screen, scroll down." | Starts a live Freefall desktop task. |
 | "Minimise Notepad." / "Maximise Chrome." / "Restore Notepad." | Changes that window locally, then reads its state back before saying it is done. |
 | "Snap Chrome to the left." / "Move it to the right." | Fills the left or right half of the window's monitor. |
@@ -42,13 +44,13 @@ During that two-minute window, nearby speech can also be interpreted as a comman
 | "Jarvis, stop watching my screen." | Disables screen access and cancels queued and running screen tasks. Chat continues. |
 | "Jarvis, mute mic." | Turns off the microphone. Use the menu to unmute. |
 
-Conversation and desktop tasks run independently. Requests of each kind run in order, and each task has a number. Window changes, launches and searches run without screenshots. A request Jarvis cannot match to a window, such as "move the mouse to the left", becomes a live desktop task as before. When a request is ambiguous, for example two Chrome windows for "move it left", Jarvis asks which one. Answer "the first one", "the second one" or a name. Press **Esc twice** to stop an active Freefall desktop task directly. Stopping cannot undo completed actions.
+Conversation and desktop tasks run independently, and the newest request wins. A new desktop request stops the desktop task that is running and drops any that are waiting. A new question stops the reply still being written. A window change or page open that is already running finishes first, because it takes well under a second. Each task has a number. Window changes, launches and searches run without screenshots. A request Jarvis cannot match to a window, such as "move the mouse to the left", becomes a live desktop task as before. When a request is ambiguous, for example two Chrome windows for "move it left", Jarvis asks which one. Answer "the first one", "the second one" or a name. Press **Esc twice** to stop an active Freefall desktop task directly. Stopping cannot undo completed actions.
 
 ## Approvals
 
 Jarvis asks before sending, deleting, paying, entering credentials and closing apps, windows or tabs. Say yes or no, or click. No answer within 60 seconds means no. An answer only counts if you began speaking after the question appeared. Jarvis's own voice, a "yes" inside its reply or a later task cannot approve anything. A WhatsApp approval covers one recipient and the exact message once. Say **Change the message to ...** or **Send it to ... instead** while the question is open, and Jarvis asks again about the new draft. The first approval no longer applies.
 
-When DeepSeek hands a computer task back, Jarvis runs it only if you asked for something on the computer and the task maps to a known operation. It refuses tasks that add sending, deleting, paying, credentials or closing you did not ask for. ACTION text inside quotes, screen content and web pages never starts a task.
+When DeepSeek hands a computer task back, Jarvis runs it only if you asked for something on the computer. A task that matches no local operation becomes a live desktop task, which looks at the screen to work out what to click. It refuses tasks that add sending, deleting, paying, credentials or closing you did not ask for. ACTION text inside quotes, screen content and web pages never starts a task.
 
 ## Animated cursor
 

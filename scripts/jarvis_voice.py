@@ -29,12 +29,18 @@ MODEL = PACK / "en_GB-northern_english_male-medium.onnx"
 URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/northern_english_male/medium/"
 HASH = "41199d55776c142c151e018cf77bea80ca5f01b7b834f81cd781df5b751bf2fb"
 PHRASES = {
-    "ready": "Yes, sir?",
+    "ready": "Yes, boss?",
     "here": "At your service, sir.",
-    "queued": "Added to the queue.",
     "stopped": "Stopped.",
     "cancelled": "Cancelled.",
 }
+
+
+def phrase_file(cache, label):
+    """The cached recording of one phrase. The name carries a hash of the words, so a changed
+    phrase is rendered again instead of playing the old recording."""
+    digest = hashlib.sha256(PHRASES[label].encode()).hexdigest()[:8]
+    return cache / f"{label}-{digest}.wav"
 
 
 def background(fn, *args):
@@ -181,7 +187,7 @@ class Audio:
             for label, phrase in PHRASES.items():
                 if self.shutdown.is_set():
                     return
-                dest = cache / (label + ".wav")
+                dest = phrase_file(cache, label)
                 if not dest.exists() or (label == "ready" and name != "ryan"):
                     try:
                         data = self.synthesize(proc, phrase)
@@ -256,7 +262,7 @@ class Audio:
                 return None
             try:
                 for name, phrase in PHRASES.items():
-                    cached = self.cache / (name + ".wav")
+                    cached = phrase_file(self.cache, name)
                     if phrase == text and (cached.exists() or self.voice_name != "ryan"):
                         return cached.read_bytes()
                 return self.synthesize(self.synth, text)

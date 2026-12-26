@@ -73,6 +73,7 @@ def test_independent_lanes_and_queue(tasks, monkeypatch):
     monkeypatch.setattr(tasks.jarvis, "desktop", desktop)
     monkeypatch.setattr(tasks.jarvis, "chat", chat)
     jobs = tasks.Jobs(lambda *args: events.put(args))
+    jobs.supersede = False  # queue mode: each request waits for the one before it
     jobs.submit("open first")
     assert opened.wait(2)
     jobs.submit("open second")
@@ -107,6 +108,7 @@ def test_stop_drops_queued_actions(tasks, monkeypatch):
 
     monkeypatch.setattr(tasks.jarvis, "desktop", desktop)
     jobs = tasks.Jobs(lambda *args: None)
+    jobs.supersede = False
     jobs.submit("open first")
     jobs.submit("open second")
     assert started.wait(2)
@@ -155,12 +157,41 @@ def test_chrome_no_remote_calls_or_permission_dialog(tasks, monkeypatch, request
     monkeypatch.setattr(tasks, "launch", calls.append)
     monkeypatch.setattr(tasks.jarvis, "desktop", unexpected)
     monkeypatch.setattr(tasks.jarvis, "chat", unexpected)
-    jobs = tasks.Jobs(lambda *args: events.put(args))
+    jobs = tasks.Jobs(lambda *args: events.put(args), desk=no_windows())
     jobs.submit(request_text)
     assert events.get(timeout=2)[0] == "working"
     kind, item = events.get(timeout=2)
     assert kind == "finished" and item[2] == "Opening Chrome."
     assert calls == ["Chrome"]
+
+
+def no_windows():
+    """A desktop with no windows open, so tests never read or move the real ones."""
+    from jarvis_windows import Desk
+    from test_jarvis_parts import FakeWin
+
+    return Desk(FakeWin([]), own_pid=999, wait=lambda s: None)
+
+
+def test_open_chrome_brings_the_open_window_forward_instead_of_a_new_one(tasks, monkeypatch):
+    from jarvis_windows import Desk
+    from test_jarvis_parts import CHROME, NOTEPAD, FakeWin
+
+    events = Queue()
+    calls = []
+    monkeypatch.setattr(tasks, "launch", lambda *a, **kw: calls.append((a, kw)))
+    fake = FakeWin([NOTEPAD, CHROME])
+    jobs = tasks.Jobs(lambda *args: events.put(args), desk=Desk(fake, own_pid=999, wait=lambda s: None))
+    jobs.submit("Open Chrome")
+    while (event := events.get(timeout=2))[0] != "finished":
+        pass
+    assert event[1][2] == "Chrome is in front." and calls == [] and fake.fg == CHROME.hwnd
+    assert jobs.context.window.hwnd == CHROME.hwnd  # "move it left" now means this window
+    # A search still opens one tab in that browser, never a new window.
+    jobs.submit("search google for cats")
+    while (event := events.get(timeout=2))[0] != "finished":
+        pass
+    assert calls == [(("Chrome",), {"url": "https://www.google.com/search?q=cats"})]
 
 
 def test_local_app_does_not_inherit_credentials(tasks, monkeypatch, tmp_path):
@@ -278,6 +309,8 @@ def test_speech_interrupt_and_followups(tasks, monkeypatch, tmp_path, interprete
     app = w.Companion(root, start=False)
     try:
         assert app.panel.state() == "withdrawn"
+        assert app.wake.always  # the default; this test covers wake-word mode
+        app.wake.always = False
         app.mic = "ready"
         app.jobs.submit = Mock()
         app.audio.last_phrase = "I found an answer to your question."
@@ -295,10 +328,10 @@ def test_speech_interrupt_and_followups(tasks, monkeypatch, tmp_path, interprete
         assert [c.args[0] for c in app.jobs.submit.call_args_list] == ["open Chrome"]
         app.sound(dict(start=now + 2, text="Open Calculator", overlap=2))
         assert app.jobs.submit.call_args.args[0] == "Open Calculator"
-        app.audio.last_phrase = "Yes, sir?"
-        app.sound(dict(start=now + 4, text="Yes, sir.", overlap=1))
+        app.audio.last_phrase = w.PHRASES["ready"]
+        app.sound(dict(start=now + 4, text="Yes, boss.", overlap=1))
         assert app.jobs.submit.call_count == 2
-        app.sound(dict(start=now + 5, text="Yes sir, Open Notepad.", overlap=1))
+        app.sound(dict(start=now + 5, text="Yes boss, Open Notepad.", overlap=1))
         assert app.jobs.submit.call_args.args[0] == "Open Notepad."
         assert app.jobs.submit.call_count == 3
         assert app.panel.state() == "withdrawn"
@@ -308,6 +341,45 @@ def test_speech_interrupt_and_followups(tasks, monkeypatch, tmp_path, interprete
         assert app.jobs.submit.call_count == 3
         app.sound(dict(start=now + 128, text="Jarvis, go to sleep."))
         assert app.wake.until == 0
+    finally:
+        app.close()
+
+
+def test_always_listening_needs_no_wake_word(tasks, monkeypatch, tmp_path, interpreter):
+    import jarvis_widget as w
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(w, "PREFS", tmp_path / "preferences.json")
+    root = w.tk.Toplevel(interpreter)
+    root.withdraw()
+    app = w.Companion(root, start=False)
+    try:
+        app.mic = "ready"
+        app.jobs.submit = Mock()
+        app.audio.say = Mock()
+        now = monotonic()
+        assert app.state()[1] == "JARVIS  /  LISTENING"
+        app.sound(dict(start=now, text="Open Calculator"))
+        assert app.jobs.submit.call_args.args[0] == "Open Calculator"
+        # Filler and Whisper's guesses on silence are not requests.
+        for n, noise in enumerate(["Thank you.", "you", "Um, okay.", "Yeah", "Thanks for watching!"], 1):
+            app.sound(dict(start=now + n, text=noise))
+        assert app.jobs.submit.call_count == 1
+        app.sound(dict(start=now + 10, text="Jarvis"))
+        app.audio.say.assert_called_with("Yes, boss?")
+        # Go to sleep: the wake word is needed again, once.
+        app.sound(dict(start=now + 11, text="Jarvis, go to sleep."))
+        assert app.state()[1] == "JARVIS  /  READY"
+        app.sound(dict(start=now + 12, text="Open Notepad"))
+        assert app.jobs.submit.call_count == 1
+        app.sound(dict(start=now + 13, text="Jarvis, open Notepad"))
+        app.sound(dict(start=now + 400, text="Scroll down"))
+        assert [c.args[0] for c in app.jobs.submit.call_args_list][1:] == ["open Notepad", "Scroll down"]
+        # The menu setting turns it off, and it is saved.
+        app.toggle_always()
+        assert '"always": false' in (tmp_path / "preferences.json").read_text()
+        app.sound(dict(start=now + 800, text="Open Calculator"))
+        assert app.jobs.submit.call_count == 3
     finally:
         app.close()
 

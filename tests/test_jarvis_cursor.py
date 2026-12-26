@@ -121,6 +121,7 @@ def test_widget_save_keeps_unrelated_fields(mods, tmp_path, monkeypatch):
         x, y, muted, watch_on = 10, 20, False, True
         audio = type("A", (), {"voice_name": "ryan", "device": None})()
         jobs = type("J", (), {"hands_free": True})()
+        wake = type("W", (), {"always": True})()
         memory = type("M", (), {"enabled": False})()
         cursor = type("C", (), {"prefs": {"theme": "rubber", "enabled": True}})()
 

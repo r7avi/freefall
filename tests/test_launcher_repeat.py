@@ -85,6 +85,18 @@ def test_launching_a_different_app_each_turn_keeps_running(monkeypatch):
     assert len(returns) == 4 and [turn for turn, _ in asked] == [1, 2, 3, 4]
 
 
+@pytest.mark.parametrize("platform, chord", [("windows", "ctrl+t"), ("windows", "ctrl+n"), ("macos", "cmd+t")])
+def test_the_same_new_tab_every_turn_stops_as_stuck_on_turn_three(monkeypatch, platform, chord):
+    """Jarvis "open a new tab here": the planner pressed ctrl+t in nine turns and
+    each copy opened one more tab, so the screen always changed. A new tab or
+    window is no progress, so the third copy is skipped."""
+    result, provider, asked, returns = _run(
+        monkeypatch, platform, f"press {chord}\nwait 10\n", task="open a new tab here"
+    )
+    assert result.status == "stuck" and result.turns == 3, result
+    assert "exactly the same actions" in provider.calls[2]["messages"][1].content
+
+
 def test_the_same_next_click_that_changes_the_screen_still_keeps_running(monkeypatch):
     """Not a launcher batch: a wizard's Next that moves the screen is progress, as before."""
     result, provider, asked, returns = _run(

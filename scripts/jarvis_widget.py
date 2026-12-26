@@ -22,7 +22,7 @@ from freefall._win32 import ensure_dpi_aware
 from jarvis_desktop import Screen
 from jarvis_art import KEY, badge, frame
 from jarvis_memory import Memory
-from jarvis_tasks import Job, Jobs, Wake, answer as yes_no, local_answer, WAKE, playback_echo, interrupt_text
+from jarvis_tasks import Jobs, Wake, answer as yes_no, local_answer, WAKE, playback_echo, interrupt_text
 from jarvis_tray import Tray, reveal_running
 from jarvis_voice import Audio, PHRASES, background
 
@@ -79,7 +79,7 @@ class Companion:
         self.voicestatus = "Loading voice"
         self.probed = None
         self.menu = None
-        self.wake = Wake()
+        self.wake = Wake(always=True)
         self.mic = "starting"
         self.tick = 0
         self.pressed = None
@@ -88,7 +88,7 @@ class Companion:
         self.stopping = False
         self.muted = False
         self.old_badge = None
-        root.title("Jarvis · Freefall")
+        root.title("Jarvis Â· Freefall")
         root.overrideredirect(True)
         root.configure(bg=KEY)
         root.attributes("-transparentcolor", KEY, "-topmost", True)
@@ -100,6 +100,7 @@ class Companion:
             x, y = int(settings["x"]), int(settings["y"])
             self.muted = bool(settings.get("muted"))
             self.watch_on = bool(settings.get("watch", True))
+            self.wake.always = settings.get("always", True) is not False
             if isinstance(settings.get("device"), int):
                 self.audio.device = settings["device"]
             # Version 2 settings made Ryan the default voice. Earlier files only stored the old default.
@@ -206,7 +207,7 @@ class Companion:
         if self.menu is not None:
             self.menu.destroy()
         m = self.menu = tk.Menu(self.root, tearoff=False)
-        m.add_command(label="Jarvis   ·   " + self.state()[1], state="disabled")
+        m.add_command(label="Jarvis   Â·   " + self.state()[1], state="disabled")
         m.add_separator()
         m.add_command(label="Open conversation", command=self.conversation)
         if self.tray and self.tray.present:
@@ -238,6 +239,10 @@ class Companion:
         )
         self.ask_var = tk.BooleanVar(value=not self.jobs.hands_free)
         settings.add_checkbutton(label="Ask before every desktop step", variable=self.ask_var, command=self.toggle_ask)
+        self.always_var = tk.BooleanVar(value=self.wake.always)
+        settings.add_checkbutton(
+            label="Listen without the wake word", variable=self.always_var, command=self.toggle_always
+        )
         self.memory_var = tk.BooleanVar(value=self.memory.enabled)
         settings.add_checkbutton(
             label="Remember preferences I ask for  (this PC only)", variable=self.memory_var, command=self.toggle_memory
@@ -290,8 +295,12 @@ class Companion:
         self.audio.restart.set()
         self.save()
 
-    def ready(self):
-        self.wake.clear()
+    def ready(self, doze=True):
+        """End follow-up listening. Dozing also needs "Jarvis" again when always listening is on."""
+        if doze:
+            self.wake.doze()
+        else:
+            self.wake.clear()
         self.probed = None
         self.audio.hearing = None
         self.audio.interrupt()
@@ -309,6 +318,18 @@ class Companion:
 
     def toggle_ask(self):
         self.jobs.hands_free = not self.jobs.hands_free
+        self.save()
+
+    def toggle_always(self):
+        self.wake.always = not self.wake.always
+        self.wake.dozing = False
+        self.line(
+            "Info",
+            "Listening without the wake word. Nearby speech can be taken as a request. Say Jarvis, go to sleep "
+            "to pause it, or mute the microphone."
+            if self.wake.always
+            else "Say Jarvis first. Follow-ups work without it for two minutes.",
+        )
         self.save()
 
     def toggle_memory(self):
@@ -396,6 +417,7 @@ class Companion:
                         voice=self.audio.voice_name,
                         device=self.audio.device,
                         ask_steps=not self.jobs.hands_free,
+                        always=self.wake.always,
                         memory=self.memory.enabled,
                         voice_version=2,
                         cursor=self.cursor.prefs,
@@ -510,10 +532,7 @@ class Companion:
             # A yes or no with no question waiting approves nothing and needs no model call.
             self.reply("Nothing is waiting for approval, sir." if said else "Very well.", turn)
         else:
-            busy = {job.lane for job in self.jobs.active()}
-            job = self.jobs.submit(text, turn=turn)
-            if isinstance(job, Job) and job.lane in busy:
-                self.audio.say(PHRASES["queued"])
+            self.jobs.submit(text, turn=turn)
         if turn is not None:
             self.turns.append(turn)
 
@@ -544,7 +563,7 @@ class Companion:
             if tagged:
                 text = tagged
             elif spoken == PHRASES["ready"]:
-                text = re.sub(r"^yes[ ,]+sir\b[,.!? ]*", "", text, flags=re.I)
+                text = re.sub(r"^yes[ ,]+(?:sir|boss)\b[,.!? ]*", "", text, flags=re.I)
                 if playback_echo(text, spoken):
                     text = ""
             elif playback_echo(text, spoken) or (overlap == 1 and self.probed != start):
@@ -567,7 +586,7 @@ class Companion:
             self.submit(request, start, turn, during_speech=during)
 
     def stop(self):
-        self.ready()
+        self.ready(doze=False)
         self.jobs.stop()
         self.line("Info", "Stop requested. Cleared the waiting tasks.")
         self.audio.say(PHRASES["stopped"])
@@ -675,14 +694,16 @@ class Companion:
             return ("idle", "STARTING") if self.mic == "starting" else ("alert", "MIC OFFLINE")
         if self.audio.playing:
             return "active", "SPEAKING"
-        listening = monotonic() < self.wake.until
-        if self.listening and not listening:
+        following = monotonic() < self.wake.until
+        if self.listening and not following:
             self.jobs.sleep()  # follow-up listening ended: "it" and "that" no longer refer to anything
-        self.listening = listening
-        if listening:
+        self.listening = following
+        if following:
             return "active", "LISTENING" if not count else f"LISTENING  /  {count}"
         if count:
             return "work", f"WORKING   /   {count}"
+        if self.wake.always and not self.wake.dozing:
+            return "idle", "JARVIS  /  LISTENING"
         return "idle", "JARVIS  /  READY"
 
     def get_frame(self, state, index):

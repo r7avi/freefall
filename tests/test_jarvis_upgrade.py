@@ -49,7 +49,9 @@ def tasks(monkeypatch):
         ("tell me a joke", "ACTION: open notepad", "intent"),
         ("take me to my inbox", "ACTION: delete every email in the inbox", "scope"),
         ("get me to the store", "ACTION: buy the cheapest laptop", "scope"),
-        ("get me sorted out", "ACTION: think about it", "unrecognised"),
+        # No local operation matches: the live agent looks at the screen instead of refusing.
+        ("get me sorted out", "ACTION: think about it", "live"),
+        ("put on some music", "ACTION: Start playing music in Spotify", "live"),
         ("open the news", "Here is the news.", None),
     ],
 )
@@ -340,3 +342,8 @@ def test_tasks_menu_and_memory_settings(tasks, monkeypatch, tmp_path, interprete
         assert "Timings:" in app.history.get("1.0", "end")
     finally:
         app.close()
+
+
+def test_live_guidance_names_no_protected_action(tasks):
+    """The guidance added to every live task must never change what the safety gate asks about."""
+    assert tasks.categories(tasks.jarvis.GUIDE) == set() and "\n" not in tasks.jarvis.GUIDE

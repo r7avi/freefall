@@ -155,9 +155,11 @@ def plain(text):
 
 
 DESKTOP_INTENT = re.compile(
-    r"\b(?:open|launch|start|search|google|look up|play|pause|send|message|text|type|click|scroll|close|"
-    r"download|go to|navigate|show me|take me|get me|bring up|switch|minimi[sz]e|maximi[sz]e|move|snap|"
-    r"find|watch|mute|unmute|volume|fill|copy|paste|save|rename|create|delete)\b",
+    r"\b(?:open|launch|start|search|google|look up|play|pause|resume|stop the|skip|send|message|text|type|"
+    r"write|reply|answer the|click|tap|press|select|choose|scroll|close|download|upload|install|go to|go back|"
+    r"navigate|show me|take me|get me|bring up|pull up|put on|switch|minimi[sz]e|maximi[sz]e|move|snap|find|"
+    r"watch|listen to|mute|unmute|volume|turn (?:on|off|up|down)|increase|decrease|enable|disable|set|change|"
+    r"fill|copy|paste|save|rename|create|delete|check my|read (?:this|the|my)|zoom|refresh|reload|new tab)\b",
     re.I,
 )
 KNOWLEDGE = re.compile(
@@ -197,7 +199,8 @@ def handoff(user, reply):
         return None, "scope"
     lane = route(instruction)[0]
     if lane == "chat":
-        return None, "unrecognised"
+        # No local operation matches: the live desktop agent looks at the screen and works it out.
+        lane = "live"
     return instruction, lane
 
 
@@ -228,6 +231,14 @@ class Job:
     def title(self):
         text = " ".join(self.text.split())
         return text if len(text) <= 44 else text[:41].rsplit(" ", 1)[0] + "..."
+
+
+@dataclass(frozen=True)
+class Front:
+    """An open window brought forward instead of a new launch, and what to say about it."""
+
+    window: object
+    reply: str
 
 
 class Context:
@@ -360,6 +371,9 @@ class Jobs:
         self.speaker = None
         # Hands-free: ordinary desktop steps run without approval. Protected steps still ask.
         self.hands_free = True
+        # The newest request wins: a new desktop request cancels the desktop work still waiting or
+        # running, and a new chat request cancels the reply still being written. False queues them.
+        self.supersede = True
         # Categories and text the user approved for the running desktop task (a WhatsApp send).
         self.approved, self.approved_text, self.approved_name = frozenset(), "", ""
         # The WhatsApp draft awaiting approval. An edit declines it and asks again.
@@ -422,12 +436,26 @@ class Jobs:
                 ):
                     self.post("note", "Ignored a repeated request.")
                     return None
+            replaced = []
+            if self.supersede:
+                # A running window change or page open takes well under a second: it finishes and reports.
+                replaced = [
+                    j
+                    for j in self.jobs.values()
+                    if j.lane == lane
+                    and j.generation == self.generation
+                    and (j.status == "queued" or (j.status == "running" and j.mode != "op"))
+                ]
             self.counter += 1
             job = Job(self.counter, mode, text, self.generation, lane, op=op, origin=origin, browser=browser, turn=turn)
             self.jobs[job.id] = job
             for old in [j for j in list(self.jobs.values()) if j.status in {"done", "cancelled"}][:-20]:
                 self.jobs.pop(old.id, None)
             self.pending[job.id] = mode
+        for old in replaced:
+            # Cancelled before the new job is queued, so the lane never starts the old one.
+            if self.cancel(old) and lane == "desktop":
+                self.post("note", f"Stopped task {old.id} ({old.title}) for the new request.")
         self.queues[lane].put(job)
         return job
 
@@ -924,6 +952,24 @@ class Jobs:
             )
         return "live", "WhatsApp Desktop is open. " + text
 
+    def bring_forward(self, name):
+        """A browser window that is already open, brought to the front, or None when none is open.
+        Starting the browser again would open a second window. Window lookup errors mean None."""
+        if name not in {"Chrome", "Edge"}:
+            return None
+        exes = ALIASES[name.lower()]
+        try:
+            windows = [w for w in self.desk.windows() if w.exe in exes]
+            if not windows:
+                return None
+            shown = self.desk.focus(windows[0])
+        except OSError:
+            return None
+        if shown is None:
+            return Front(windows[0], f"{name} is already open, but Windows kept it behind other windows.")
+        self._visual("verified")  # read back from Windows
+        return Front(shown, f"{name} is in front.")
+
     def search_browser(self, job=None):
         if job is not None and job.browser:
             return job.browser
@@ -1001,6 +1047,7 @@ class Jobs:
                 elif rest and (found := browser_url(rest)) and "youtube.com" in found:
                     url, rest = found, ""
             label = name[4:].title() if name.startswith("app:") else name
+            front = None
             try:
                 if name.startswith("app:"):
                     jarvis_desktop.launch_app(jarvis_desktop.start_apps()[name[4:]])
@@ -1011,14 +1058,18 @@ class Jobs:
                     return f"Searching Google in {name}."
                 elif url:
                     launch(name, url=url)
-                else:
+                elif (front := self.bring_forward(name)) is None:
                     launch(name)
             except (OSError, KeyError):
                 return f"I couldn't start {label}. Check its Windows installation."
             self.context.opened(label)
+            if front:
+                self.context.window = front.window
             if not rest:
+                if front:
+                    return front.reply
                 return f"Opening {label}."
-            sleep(1.5)
+            sleep(0.4 if front else 1.5)
             text = f"In {label}, {rest}"
             mode = "live"
             self.screen_text = text
@@ -1047,12 +1098,11 @@ class Jobs:
 
     def chat_job(self, job):
         result, spoken = asyncio.run(self.answer(job.generation, job.text, job))
-        instruction, why = handoff(job.text, result)
+        instruction, why = handoff(job.text, result)  # why is the lane when instruction is set
         if instruction and job.generation == self.generation and job.origin == "user":
             # The model hands computer tasks back. Only a validated, matching request becomes a desktop job.
             self.post("note", "Doing: " + instruction)
-            lane = route(instruction)[0]
-            self.enqueue(lane, instruction, origin="handoff")
+            self.enqueue(why, instruction, origin="handoff")
             return "Right away, sir.", False
         if why:
             self.post("note", f"Ignored a control line from the chat model ({why}).")
@@ -1175,12 +1225,29 @@ def interrupt_text(text, spoken):
     return text[matches[-1].start() :]
 
 
+# With no wake name, these on their own are filler, background talk or Whisper's usual guesses on noise.
+STRAY = re.compile(
+    r"(?:(?:um+|uh+|hm+|mm+|ah+|oh+|okay|ok|yeah|yep|yes|no|nope|right|so|well|bye|you|huh|what|wow|cool|nice|"
+    r"hello|hi|hey|i see|thank you|thanks|thanks for watching|thank you for watching|please subscribe|"
+    r"see you|see you next time|thank you so much)[\s,.!?]*)+",
+    re.I,
+)
+
+
+def stray(text):
+    return not words(text) or bool(STRAY.fullmatch(text.strip()))
+
+
 class Wake:
     TIMEOUT = 120.0
 
-    def __init__(self, clock=None):
+    def __init__(self, clock=None, always=False):
         self.until = self.since = 0
         self.clock = clock or (lambda: monotonic())
+        # Always listening: speech without the wake name is a request too. "Go to sleep" dozes
+        # until the next "Jarvis".
+        self.always = always
+        self.dozing = False
 
     def arm(self, start):
         self.since = start
@@ -1189,17 +1256,32 @@ class Wake:
     def clear(self):
         self.until = self.since = 0
 
-    def listening(self):
+    def doze(self):
+        """Wake-word only until the next "Jarvis", in either mode."""
+        self.clear()
+        self.dozing = True
+
+    def following(self):
+        """Inside the two minutes after an accepted request."""
         return self.clock() < self.until
 
+    def listening(self):
+        return (self.always and not self.dozing) or self.following()
+
     def heard(self, text, started, echo=False):
-        """An explicit wake or an accepted follow-up restarts the inactivity timer. Nothing else does."""
+        """An explicit wake or an accepted follow-up restarts the inactivity timer. Nothing else does.
+        Always listening also accepts untagged speech, except filler and noise."""
         if not text or not words(text):
             return None
         match = WAKE.match(text)
         if match:
             text = text[match.end() :].strip()
-        elif echo or not self.since < started <= self.until:
+            self.dozing = False
+        elif echo:
+            return None
+        elif not (self.since < started <= self.until or (self.always and not self.dozing)):
+            return None
+        elif self.always and stray(text):
             return None
         else:
             # Speech before a wake name inside a follow-up never reaches the chat model.

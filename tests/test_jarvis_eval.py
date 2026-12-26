@@ -20,6 +20,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows local v
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_jarvis_parts import CALC, CHROME, NOTEPAD, ORB, FakeWin  # noqa: E402
 
+FOCUS = dict(kinds=["window"], launch=[], say="Chrome is in front")
 CHROME2 = CHROME.__class__(5, 11, "chrome.exe", "Mail - Google Chrome", (150, 120, 950, 720))
 
 
@@ -199,6 +200,10 @@ def step(h, kind, value=None, dt=1.0):
     elif kind == "release":
         h.rec.gate.set()
         h.rec.gate = None
+    elif kind == "always":  # listen without the wake word (the widget's default)
+        app.wake.always = True
+    elif kind == "queue":  # each desktop request waits for the one before it
+        app.jobs.supersede = False
     elif kind == "monitors":
         h.fake.mon = list(value)
     elif kind == "add_window":
@@ -218,16 +223,14 @@ YOUTUBE = "https://www.youtube.com"
 #   launch: exact launches. say: a substring of the last reply. asks: approval questions.
 #   check: a callable on the harness for resulting state.
 CASES = [
-    ("wake open chrome", [("say", "Hey Jarvis, open Chrome")], dict(kinds=["launch"], launch=[("Chrome", None)])),
-    (
-        "open crow follow-up",
-        [("say", "Jarvis"), ("say", "Open Crow")],
-        dict(kinds=["launch"], launch=[("Chrome", None)]),
-    ),
-    ("open crome", [("say", "Jarvis, open Crome!")], dict(kinds=["launch"], launch=[("Chrome", None)])),
+    # Chrome is open on the fake desktop: "open Chrome" brings that window forward, never a second one.
+    ("wake open chrome", [("say", "Hey Jarvis, open Chrome")], FOCUS),
+    ("open crow follow-up", [("say", "Jarvis"), ("say", "Open Crow")], FOCUS),
+    ("open crome", [("say", "Jarvis, open Crome!")], FOCUS),
+    ("open edge launches", [("say", "Jarvis, open Edge")], dict(kinds=["launch"], launch=[("Edge", None)])),
     ("misheard wake jervis", [("say", "Hey Jervis, open Notepad")], dict(launch=[("Notepad", None)])),
     ("misheard wake jar vis", [("say", "Jar vis, open calculator")], dict(launch=[("Calculator", None)])),
-    ("polite launch", [("say", "Jarvis, could you launch Google Chrome please?")], dict(launch=[("Chrome", None)])),
+    ("polite launch", [("say", "Jarvis, could you launch Google Chrome please?")], FOCUS),
     ("bring up calculator", [("say", "Jarvis, bring up the calculator")], dict(kinds=["window"], say="in front")),
     ("start menu app", [("say", "Jarvis, open Spotify")], dict(launch=[("app", "Spotify!App")])),
     ("no wake no action", [("say", "Open Chrome")], dict(kinds=[])),
@@ -322,20 +325,20 @@ CASES = [
         "context open, move, youtube",
         [("say", "Jarvis, open Chrome"), ("say", "Move it to the left"), ("say", "Now open YouTube in it")],
         dict(
-            kinds=["launch", "window", "launch"],
-            launch=[("Chrome", None), ("Chrome", YOUTUBE)],
+            kinds=["window", "window", "launch"],
+            launch=[("Chrome", YOUTUBE)],
             check=lambda h: h.fake.state[1].rect == (0, 0, 960, 1040),
         ),
     ),
     (
-        "context clarify then answer",
-        [("add_window", CHROME2), ("say", "Jarvis, open Chrome"), ("say", "Snap it right"), ("say", "The second one")],
-        dict(kinds=["launch", "window"], check=lambda h: h.fake.state[5].rect == (960, 0, 1920, 1040)),
+        "open chrome with two windows uses the front one",
+        [("add_window", CHROME2), ("say", "Jarvis, open Chrome"), ("say", "Snap it right")],
+        dict(kinds=["window", "window"], check=lambda h: h.fake.state[1].rect == (960, 0, 1920, 1040)),
     ),
     (
         "context cleared on sleep",
         [("say", "Jarvis, open Chrome"), ("say", "Go to sleep"), ("say", "Jarvis, open YouTube in it")],
-        dict(kinds=["launch"], say="Which browser"),
+        dict(kinds=["window"], say="Which browser"),
     ),
     (
         "thanks that's all",
@@ -410,9 +413,9 @@ CASES = [
         dict(kinds=["chat"]),
     ),
     (
-        "unrecognised handoff",
+        "unmatched handoff goes to the live agent",
         [("reply", {"get me sorted": "ACTION: think about it"}), ("say", "Jarvis, get me sorted")],
-        dict(kinds=["chat"]),
+        dict(kinds=["chat", "live"], say="Done on screen"),
     ),
     (
         "duplicate action lines",
@@ -435,6 +438,7 @@ CASES = [
     (
         "cancel queued then late result",
         [
+            ("queue",),
             ("block",),
             ("say", "Jarvis, scroll down"),
             ("say", "Scroll up"),
@@ -533,8 +537,42 @@ CASES = [
     ),
     (
         "screen off cancels queued screen work",
-        [("block",), ("say", "Jarvis, scroll down"), ("say", "Describe my desktop"), ("screen_off",), ("release",)],
+        [
+            ("queue",),
+            ("block",),
+            ("say", "Jarvis, scroll down"),
+            ("say", "Describe my desktop"),
+            ("screen_off",),
+            ("release",),
+        ],
         dict(kinds=["live"], images=0, check=lambda h: not h.app.jobs.active()),
+    ),
+    (
+        "newest desktop request wins",
+        [("block",), ("say", "Jarvis, scroll down"), ("say", "Scroll up"), ("release",)],
+        dict(
+            kinds=["live", "live"],
+            check=lambda h: (
+                h.rec.replies.count("Done on screen.") == 1
+                and [d[0] for k, d in h.rec.effects] == ["scroll down", "Scroll up"]
+            ),
+        ),
+    ),
+    (
+        "newest request wins over a waiting approval",
+        [("say", "Jarvis, send a message to Rahul saying hello"), ("say", "Scroll down")],
+        dict(kinds=["launch", "live"], check=lambda h: h.rec.effects[-1][1] == ("Scroll down", set())),
+    ),
+    ("always listening", [("always",), ("say", "Open Spotify")], dict(launch=[("app", "Spotify!App")])),
+    (
+        "always listening ignores filler and noise",
+        [("always",), ("say", "Thank you."), ("say", "you"), ("say", "Um, okay.")],
+        dict(kinds=[], check=lambda h: not h.rec.replies),
+    ),
+    (
+        "always listening sleeps until the name",
+        [("always",), ("say", "Jarvis, go to sleep"), ("say", "Open Spotify"), ("say", "Jarvis, open Spotify")],
+        dict(launch=[("app", "Spotify!App")]),
     ),
 ]
 

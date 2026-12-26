@@ -592,6 +592,12 @@ APP_SEARCH_COMBOS = {
     "windows": [{"cmd"}, {"cmd", "s"}, {"control", "escape"}],
     "linux": [{"cmd"}, {"cmd", "space"}, {"option", "f2"}],
 }
+# New tab, new window and new private window: each press opens one more.
+NEW_TAB_COMBOS = {
+    "macos": [{"cmd", "t"}, {"cmd", "n"}, {"cmd", "shift", "n"}],
+    "windows": [{"control", "t"}, {"control", "n"}, {"control", "shift", "n"}],
+    "linux": [{"control", "t"}, {"control", "n"}, {"control", "shift", "n"}],
+}
 ADDRESS_BAR_COMBOS = {
     "macos": [{"cmd", "l"}, {"cmd", "t"}],
     "windows": [{"control", "l"}, {"control", "t"}, {"option", "d"}],
@@ -2940,7 +2946,7 @@ class Brain:
             self._turn_submits = has_line_break(text) or "\t" in text or "\x19" in text
         elif self._turn_typed and cmd.verb == "press" and (RETURN_KEYS | {"tab"}) & set(cmd.args.get("keys", ())):
             self._turn_submits = True
-        if cmd.verb == "press" and self._opens_app_search(cmd):
+        if cmd.verb == "press" and (self._opens_app_search(cmd) or self._opens_tab_or_window(cmd)):
             self._turn_launches = True
         if self._repeat_streak < 1:
             return False
@@ -2995,6 +3001,18 @@ class Brain:
             if chord_keys(cmd.args.get("keys", ())) not in APP_SEARCH_COMBOS.get(platform, ()):
                 return False
             return platform != "linux" or linux_desktop_has_launcher()
+        except Exception:
+            return False
+
+    def _opens_tab_or_window(self, cmd: Command) -> bool:
+        """`cmd` presses the new tab or new window shortcut. Each copy opens one
+        more blank tab or window, so the screen changes every time and a changed
+        screen is no sign of progress (Jarvis: "open a new tab here", ctrl+t in
+        nine turns, nine tabs). Any error is no."""
+        try:
+            if self.gate.held:
+                return False
+            return chord_keys(cmd.args.get("keys", ())) in NEW_TAB_COMBOS.get(resolve_platform(self.cfg.platform), ())
         except Exception:
             return False
 

@@ -89,3 +89,36 @@ def test_speech_failure_uses_windows_and_redacts(monkeypatch):
     assert "example-credential" not in render.call_args.args[0]
     assert voice.local
     play.assert_called_once_with(b"wav", 6)
+
+
+def test_stale_tasks_are_closed_so_old_requests_never_reach_the_prompt(monkeypatch, tmp_path):
+    from freefall.tasks import TaskStore
+
+    store = TaskStore(tmp_path / "tasks.sqlite")
+    for title in ("open WhatsApp", "scroll down", "open a new tab here"):
+        store.add(title)
+    store.close()
+    monkeypatch.delenv("FREEFALL_DATA_DIR", raising=False)
+    assert jarvis.close_stale_tasks() == 0  # not configured: never another store
+    monkeypatch.setenv("FREEFALL_DATA_DIR", str(tmp_path))
+    assert jarvis.close_stale_tasks() == 3
+    store = TaskStore(tmp_path / "tasks.sqlite")
+    assert {t.status for t in store.list()} == {"done"} and store.summary() == "none"
+    store.close()
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_live_tasks_get_one_line_of_guidance(monkeypatch, live):
+    seen = []
+
+    def run(args):
+        seen.append(args.text)
+        args.on_result(SimpleNamespace(status="done", summary="Done."))
+
+    monkeypatch.delenv("FREEFALL_DATA_DIR", raising=False)
+    monkeypatch.setattr(jarvis.cli, "cmd_run", run)
+    jarvis.desktop("open a new tab\nhere", live)
+    if live:
+        assert "\n" not in seen[0] and seen[0] == "open a new tab here" + jarvis.GUIDE
+    else:
+        assert seen[0] == "open a new tab\nhere"  # a preview acts on nothing
